@@ -20,6 +20,7 @@ RUN npm install --omit=dev && npm install tsx
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server.ts ./server.ts
 COPY --from=builder /app/server ./server
+COPY --from=builder /app/scripts ./scripts
 COPY --from=builder /app/src/types ./src/types
 
 EXPOSE 3000

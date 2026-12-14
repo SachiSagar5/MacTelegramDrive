@@ -2,23 +2,18 @@
 
 TeleMount runs an Express server with live Telegram MTProto sessions, disk-backed resumable chunked uploads, and an RFC 4918 WebDAV server (`/webdav`). Two Cloudflare deployment paths are included.
 
-## Option 1: Cloudflare Containers (`wrangler deploy`)
+## Option 1: Cloudflare Containers (`wrangler deploy` or Workers Builds CI)
 
 Cloudflare Containers runs the Node.js Express server inside a managed container behind a Cloudflare Worker with HTTPS, making native macOS Finder WebDAV (`⌘K` / `mount_webdav`) reachable from anywhere.
 
-1. Install Wrangler and the Cloudflare Containers SDK locally:
-   ```bash
-   npm install -D wrangler
-   npm install @cloudflare/containers
-   ```
-2. Update `vars.APP_URL` in `wrangler.jsonc` to your Workers URL or custom domain (for example, `https://drive.yourdomain.com`).
-3. Authenticate with Cloudflare and set your Telegram secrets (never commit them to `wrangler.jsonc`):
+1. `@cloudflare/containers` is already included in `package.json` and `wrangler.jsonc` is configured for Worker name `mactelegramdrive`.
+2. Add your Telegram API secrets in Cloudflare Dashboard (**Workers & Pages → Settings → Variables and Secrets**) or via Wrangler CLI (never commit secrets in `wrangler.jsonc`):
    ```bash
    npx wrangler login
    npx wrangler secret put TELEGRAM_API_ID
    npx wrangler secret put TELEGRAM_API_HASH
    ```
-4. Deploy (requires Docker running locally to build `./Dockerfile`):
+3. Deploy via Cloudflare Workers Builds (connected Git repo) or locally (requires Docker running locally to build `./Dockerfile`):
    ```bash
    npx wrangler deploy
    ```
