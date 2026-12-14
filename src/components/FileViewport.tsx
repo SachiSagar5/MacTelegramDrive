@@ -3,16 +3,27 @@ import {
   ChevronRight,
   Download,
   Edit3,
+  Eye,
   FolderInput,
   FolderPlus,
   FilePlus2,
+  Play,
   RotateCcw,
   Star,
   Trash2,
   Upload,
 } from 'lucide-react';
 import type { DriveItem, SidebarSection, ViewMode } from '../types/drive';
-import { formatBytes, formatDateTime, getFileKindLabel, isEditableTextFile } from '../utils/format';
+import {
+  formatBytes,
+  formatDateTime,
+  getFileKindLabel,
+  isEditableTextFile,
+  isPreviewableAudio,
+  isPreviewableImage,
+  isPreviewableMedia,
+  isPreviewableVideo,
+} from '../utils/format';
 import { DriveItemIcon } from './FileIcons';
 
 interface FileViewportProps {
@@ -37,6 +48,7 @@ interface FileViewportProps {
   onNewFolder: () => void;
   onNewDocument: () => void;
   onUploadClick: () => void;
+  getDirectStreamUrl?: (item: DriveItem) => string | null;
 }
 
 export function FileViewport({
@@ -61,8 +73,10 @@ export function FileViewport({
   onNewFolder,
   onNewDocument,
   onUploadClick,
+  getDirectStreamUrl,
 }: FileViewportProps) {
   const [dragActive, setDragActive] = useState(false);
+  const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
 
   function handleDragOver(e: React.DragEvent) {
     e.preventDefault();
@@ -258,6 +272,11 @@ export function FileViewport({
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
             {visibleItems.map((item) => {
               const selected = item.id === selectedItemId;
+              const thumbUrl =
+                !item.trashed && isPreviewableImage(item) && !failedThumbIds[item.id]
+                  ? getDirectStreamUrl?.(item) ?? null
+                  : null;
+              const isPlayable = !item.trashed && (isPreviewableVideo(item) || isPreviewableAudio(item));
               return (
                 <div
                   key={item.id}
@@ -279,8 +298,32 @@ export function FileViewport({
                       <Star className="w-3.5 h-3.5 fill-[#F59E0B] text-[#F59E0B]" />
                     )}
                   </div>
-                  <div className="my-2">
-                    <DriveItemIcon item={item} size="lg" />
+                  <div className="my-2 relative flex items-center justify-center w-full h-16">
+                    {thumbUrl ? (
+                      <img
+                        src={thumbUrl}
+                        alt={item.name}
+                        loading="lazy"
+                        onError={() => setFailedThumbIds((prev) => ({ ...prev, [item.id]: true }))}
+                        className="max-h-16 max-w-full rounded object-cover border border-[#E5E7EB]/70 dark:border-[#2A2C32]"
+                      />
+                    ) : (
+                      <DriveItemIcon item={item} size="lg" />
+                    )}
+                    {isPlayable && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenFile(item);
+                        }}
+                        title="Play stream"
+                        aria-label={`Play ${item.name}`}
+                        className="absolute bottom-0 right-1 p-1.5 rounded-full bg-[#007AFF] text-white shadow-sm opacity-0 group-hover:opacity-100 transition-opacity"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                      </button>
+                    )}
                   </div>
                   <p className="w-full text-[13px] font-medium text-[#111827] dark:text-[#F3F4F6] truncate mt-1">
                     {item.name}
@@ -365,6 +408,20 @@ export function FileViewport({
                         </div>
                       ) : (
                         <div className="inline-flex items-center gap-0.5 opacity-70 group-hover:opacity-100 transition-opacity">
+                          {item.type === 'file' && isPreviewableMedia(item) && !isEditableTextFile(item) && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenFile(item)}
+                              title={isPreviewableVideo(item) || isPreviewableAudio(item) ? 'Play stream' : 'QuickLook preview'}
+                              className="p-1.5 rounded text-[#4B5563] dark:text-[#9CA3AF] hover:text-[#007AFF] hover:bg-black/5 dark:hover:bg-white/10"
+                            >
+                              {isPreviewableVideo(item) || isPreviewableAudio(item) ? (
+                                <Play className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
                           {item.type === 'file' && isEditableTextFile(item) && (
                             <button
                               type="button"

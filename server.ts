@@ -20,8 +20,6 @@ import {
   cancelQrLogin,
   cancelResumableUpload,
   createFolder,
-  downloadFileFromDrive,
-  downloadFileRangeFromDrive,
   getResumableUploadStatus,
   getSessionByToken,
   getWebDavMountInfo,
@@ -32,11 +30,13 @@ import {
   logoutSession,
   permanentlyDeleteItem,
   pollQrLogin,
+  resolvePlaybackMimeType,
   restoreSessionByToken,
   sanitizeItemName,
   startPhoneLogin,
   startQrLogin,
   startResumableUploadFinalize,
+  streamFileFromDrive,
   updateItemMetadata,
   uploadFilePathToDrive,
   uploadFileToDrive,
@@ -647,59 +647,110 @@ async function startServer() {
     }
   });
 
-  // Download or preview raw file bytes with RFC 7233 HTTP Range support for resumable downloads
-  app.get('/api/drive/file/:id/content', requireAuth, async (req: Request, res: Response) => {
+  // Direct byte-stream endpoint for in-app media playback (images, music, videos, PDFs) & resumable downloads
+  const handleStreamFileContent = async (req: Request, res: Response) => {
+    let aborted = false;
+    const markAborted = () => {
+      aborted = true;
+    };
+    req.on('aborted', markAborted);
+    res.on('close', markAborted);
+
     try {
       const session = (req as Request & { driveSession: ActiveSession }).driveSession;
       const itemId = String(req.params.id);
       const isDownload = req.query.download === '1';
-      const rangeHeader = req.headers.range;
+      const headOnly = req.method === 'HEAD';
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
 
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      await streamFileFromDrive(session, itemId, {
+        rangeHeader,
+        headOnly,
+        isAborted: () => aborted || res.destroyed || res.writableEnded,
+        onHeaders: (info) => {
+          const safeFilename = sanitizeItemName(info.item.name).replace(/"/g, '');
+          const resolvedMime = isDownload ? 'application/octet-stream' : resolvePlaybackMimeType(info.item);
+          const isSafeInlineMedia =
+            !isDownload &&
+            ((resolvedMime.startsWith('image/') && !resolvedMime.includes('svg')) ||
+              resolvedMime.startsWith('video/') ||
+              resolvedMime.startsWith('audio/') ||
+              resolvedMime === 'application/pdf');
 
-      if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
-        const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
-        if (match) {
-          const start = Number.parseInt(match[1], 10);
-          const end = match[2] ? Number.parseInt(match[2], 10) : undefined;
-          const part = await downloadFileRangeFromDrive(session, itemId, start, end);
-          const safeFilename = sanitizeItemName(part.item.name).replace(/"/g, '');
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
           res.setHeader(
-            'Content-Type',
-            isDownload ? 'application/octet-stream' : part.item.mimeType || 'application/octet-stream'
+            'Content-Security-Policy',
+            isSafeInlineMedia
+              ? "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
+              : "default-src 'none'; sandbox"
           );
+          res.setHeader('Content-Type', resolvedMime);
           res.setHeader(
             'Content-Disposition',
             `${isDownload ? 'attachment' : 'inline'}; filename="${safeFilename}"`
           );
-          if (part.totalSize === 0) {
-            res.setHeader('Content-Length', '0');
-            res.status(200).send(Buffer.alloc(0));
+          if (!isDownload) {
+            res.setHeader('Cache-Control', 'private, max-age=3600');
+          }
+
+          if (info.status === 416) {
+            res.setHeader('Content-Range', `bytes */${info.totalSize}`);
+            res.status(416);
             return;
           }
-          res.setHeader('Content-Range', `bytes ${part.start}-${part.end}/${part.totalSize}`);
-          res.setHeader('Content-Length', String(part.buffer.length));
-          res.status(206).send(part.buffer);
-          return;
-        }
-      }
 
-      const { item, buffer } = await downloadFileFromDrive(session, itemId);
-      const safeFilename = sanitizeItemName(item.name).replace(/"/g, '');
-      res.setHeader('Content-Type', isDownload ? 'application/octet-stream' : item.mimeType || 'application/octet-stream');
-      res.setHeader(
-        'Content-Disposition',
-        `${isDownload ? 'attachment' : 'inline'}; filename="${safeFilename}"`
-      );
-      res.setHeader('Content-Length', String(buffer.length));
-      res.send(buffer);
+          if (info.status === 206) {
+            res.setHeader('Content-Range', `bytes ${info.start}-${info.end}/${info.totalSize}`);
+            res.setHeader('Content-Length', String(info.contentLength));
+            res.status(206);
+          } else {
+            res.setHeader('Content-Length', String(info.contentLength));
+            res.status(200);
+          }
+
+          if (headOnly || info.contentLength === 0) {
+            res.end();
+          }
+        },
+        onChunk: async (chunk) => {
+          if (aborted || res.destroyed || res.writableEnded) return;
+          const ok = res.write(chunk);
+          if (!ok) {
+            await new Promise<void>((resolve) => {
+              const done = () => {
+                res.off('drain', done);
+                res.off('close', done);
+                res.off('error', done);
+                resolve();
+              };
+              res.once('drain', done);
+              res.once('close', done);
+              res.once('error', done);
+            });
+          }
+        },
+      });
+
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Unable to download file.';
-      res.status(404).json({ error: msg });
+      if (aborted || res.destroyed) return;
+      const msg = err instanceof Error ? err.message : 'Unable to stream file.';
+      if (!res.headersSent) {
+        res.status(404).json({ error: msg });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      req.off('aborted', markAborted);
+      res.off('close', markAborted);
     }
-  });
+  };
+
+  app.head('/api/drive/file/:id/content', requireAuth, handleStreamFileContent);
+  app.get('/api/drive/file/:id/content', requireAuth, handleStreamFileContent);
 
   // Downloadable macOS Finder .command mount script with stale-mount cleanup & connectivity diagnostics
   app.get('/api/mac/mount-script', requireAuth, (req: Request, res: Response) => {

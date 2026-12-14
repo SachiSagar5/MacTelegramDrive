@@ -54,11 +54,18 @@ import {
   scanLocalMacFolder,
   writeBlobToLocalFolder,
 } from './services/localMacMount';
-import { buildBreadcrumbs, getFolderPathSegments, isEditableTextFile } from './utils/format';
+import {
+  buildBreadcrumbs,
+  getFolderPathSegments,
+  getTelegramStreamUrl,
+  isEditableTextFile,
+  isPreviewableMedia,
+} from './utils/format';
 import { LoginView } from './components/LoginView';
 import { Sidebar } from './components/Sidebar';
 import { FileViewport } from './components/FileViewport';
 import { FileEditorModal, InspectorPanel } from './components/InspectorAndEditor';
+import { MediaPreviewModal } from './components/MediaPreviewModal';
 import { MacMountModal } from './components/MacMountModal';
 import { MoveModal, NewDocumentModal, NewFolderModal, RenameModal } from './components/ActionModals';
 import { TransferManager } from './components/TransferManager';
@@ -159,6 +166,7 @@ export default function App() {
   const [newDocOpen, setNewDocOpen] = useState(false);
   const [mountModalOpen, setMountModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<DriveItem | null>(null);
+  const [previewingItem, setPreviewingItem] = useState<DriveItem | null>(null);
   const [renamingItem, setRenamingItem] = useState<DriveItem | null>(null);
   const [movingItem, setMovingItem] = useState<DriveItem | null>(null);
 
@@ -671,6 +679,11 @@ export default function App() {
     }
   }
 
+  function getDirectStreamUrl(item: DriveItem): string | null {
+    if (mode !== 'telegram' || item.type !== 'file') return null;
+    return getTelegramStreamUrl(item);
+  }
+
   async function loadFileBlob(item: DriveItem): Promise<Blob> {
     if (mode === 'local') {
       const handle = localFileHandles.get(item.id);
@@ -963,6 +976,8 @@ export default function App() {
     downloadRuntimesRef.current.clear();
     setSelectedItemId(null);
     setCurrentFolderId(null);
+    setPreviewingItem(null);
+    setEditingItem(null);
   }
 
   // Filter & sort items for active section
@@ -1001,6 +1016,48 @@ export default function App() {
     () => items.find((entry) => entry.id === selectedItemId) ?? null,
     [items, selectedItemId]
   );
+
+  const previewableVisibleItems = useMemo(
+    () => visibleItems.filter((entry) => !entry.trashed && isPreviewableMedia(entry)),
+    [visibleItems]
+  );
+
+  // macOS Finder-style Spacebar QuickLook shortcut for selected media files
+  useEffect(() => {
+    if (mode === 'none') return;
+    function handleSpaceQuickLook(e: KeyboardEvent) {
+      if (e.key !== ' ' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (editingItem || renamingItem || movingItem || newFolderOpen || newDocOpen || mountModalOpen || previewingItem) {
+        return;
+      }
+      if (selectedItem && !selectedItem.trashed && isPreviewableMedia(selectedItem)) {
+        e.preventDefault();
+        setPreviewingItem(selectedItem);
+      }
+    }
+    window.addEventListener('keydown', handleSpaceQuickLook);
+    return () => window.removeEventListener('keydown', handleSpaceQuickLook);
+  }, [
+    mode,
+    selectedItem,
+    editingItem,
+    renamingItem,
+    movingItem,
+    newFolderOpen,
+    newDocOpen,
+    mountModalOpen,
+    previewingItem,
+  ]);
 
   if (bootingSession) {
     return (
@@ -1231,6 +1288,8 @@ export default function App() {
               setSelectedItemId(item.id);
               if (isEditableTextFile(item)) {
                 setEditingItem(item);
+              } else if (isPreviewableMedia(item)) {
+                setPreviewingItem(item);
               } else {
                 setShowInspector(true);
               }
@@ -1246,14 +1305,17 @@ export default function App() {
             onNewFolder={() => setNewFolderOpen(true)}
             onNewDocument={() => setNewDocOpen(true)}
             onUploadClick={() => fileInputRef.current?.click()}
+            getDirectStreamUrl={getDirectStreamUrl}
           />
 
           {showInspector && (
             <InspectorPanel
               item={selectedItem}
               allItems={items}
+              getDirectStreamUrl={getDirectStreamUrl}
               loadFileBlob={loadFileBlob}
               onOpenEditor={(item) => setEditingItem(item)}
+              onOpenPreview={(item) => setPreviewingItem(item)}
               onDownload={handleDownloadFile}
               onRename={(item) => setRenamingItem(item)}
               onMove={(item) => setMovingItem(item)}
@@ -1264,6 +1326,22 @@ export default function App() {
           )}
         </div>
       </div>
+
+      {/* Direct-Streaming In-App Media QuickLook / Player Modal */}
+      {previewingItem && (
+        <MediaPreviewModal
+          item={previewingItem}
+          playlist={previewableVisibleItems.some((i) => i.id === previewingItem.id) ? previewableVisibleItems : [previewingItem]}
+          getDirectStreamUrl={getDirectStreamUrl}
+          loadFileBlob={loadFileBlob}
+          onSelectItem={(next) => {
+            setPreviewingItem(next);
+            setSelectedItemId(next.id);
+          }}
+          onDownload={handleDownloadFile}
+          onClose={() => setPreviewingItem(null)}
+        />
+      )}
 
       {/* Inline File Editor Modal */}
       {editingItem && (

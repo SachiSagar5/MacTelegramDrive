@@ -61,12 +61,27 @@ export function getFileKindLabel(item: DriveItem): string {
     jpeg: 'JPEG Image',
     webp: 'WebP Image',
     gif: 'GIF Image',
+    bmp: 'Bitmap Image',
+    avif: 'AVIF Image',
+    heic: 'HEIC Image',
+    heif: 'HEIF Image',
     svg: 'SVG Vector',
     mp4: 'MP4 Video',
+    m4v: 'M4V Video',
     mov: 'QuickTime Movie',
+    webm: 'WebM Video',
+    mkv: 'MKV Video',
+    ogv: 'OGG Video',
+    avi: 'AVI Video',
     mp3: 'MP3 Audio',
-    m4a: 'Audio Recording',
+    m4a: 'M4A Audio',
     wav: 'WAV Audio',
+    flac: 'FLAC Audio',
+    ogg: 'OGG Audio',
+    oga: 'OGG Audio',
+    opus: 'Opus Audio',
+    aac: 'AAC Audio',
+    weba: 'WebM Audio',
     zip: 'ZIP Archive',
   };
   if (map[ext]) return map[ext];
@@ -126,21 +141,51 @@ export function isEditableTextFile(item: DriveItem): boolean {
   return EDITABLE_EXTENSIONS.has(getFileExtension(item.name));
 }
 
+const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'avif', 'heic', 'heif', 'ico']);
+const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'opus', 'flac', 'aac', 'weba']);
+const VIDEO_EXTENSIONS = new Set(['mp4', 'm4v', 'mov', 'webm', 'mkv', 'ogv', '3gp']);
+
 export function isPreviewableImage(item: DriveItem): boolean {
   if (item.type !== 'file') return false;
-  return item.mimeType.startsWith('image/') && !item.mimeType.includes('svg');
+  if (item.mimeType.startsWith('image/') && !item.mimeType.includes('svg')) return true;
+  return IMAGE_EXTENSIONS.has(getFileExtension(item.name));
 }
 
 export function isPreviewableAudio(item: DriveItem): boolean {
-  return item.type === 'file' && item.mimeType.startsWith('audio/');
+  if (item.type !== 'file') return false;
+  if (item.mimeType.startsWith('audio/')) return true;
+  return AUDIO_EXTENSIONS.has(getFileExtension(item.name));
 }
 
 export function isPreviewableVideo(item: DriveItem): boolean {
-  return item.type === 'file' && item.mimeType.startsWith('video/');
+  if (item.type !== 'file') return false;
+  if (item.mimeType.startsWith('video/')) return true;
+  return VIDEO_EXTENSIONS.has(getFileExtension(item.name));
 }
 
 export function isPreviewablePdf(item: DriveItem): boolean {
   return item.type === 'file' && (item.mimeType === 'application/pdf' || getFileExtension(item.name) === 'pdf');
+}
+
+export function isPreviewableMedia(item: DriveItem): boolean {
+  return (
+    isPreviewableImage(item) ||
+    isPreviewableAudio(item) ||
+    isPreviewableVideo(item) ||
+    isPreviewablePdf(item)
+  );
+}
+
+export function getTelegramStreamUrl(item: DriveItem): string {
+  const params = new URLSearchParams();
+  if (typeof item.revision === 'number') {
+    params.set('rev', String(item.revision));
+  }
+  if (item.updatedAt) {
+    params.set('t', item.updatedAt);
+  }
+  const qs = params.toString();
+  return `/api/drive/file/${encodeURIComponent(item.id)}/content${qs ? `?${qs}` : ''}`;
 }
 
 export function buildBreadcrumbs(items: DriveItem[], currentFolderId: string | null): DriveItem[] {

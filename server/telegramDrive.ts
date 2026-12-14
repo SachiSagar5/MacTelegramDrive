@@ -239,15 +239,30 @@ export function guessMimeType(filename: string, fallback = 'application/octet-st
     jpeg: 'image/jpeg',
     gif: 'image/gif',
     webp: 'image/webp',
+    bmp: 'image/bmp',
+    avif: 'image/avif',
+    heic: 'image/heic',
+    heif: 'image/heif',
+    ico: 'image/x-icon',
     svg: 'image/svg+xml',
     pdf: 'application/pdf',
     mp4: 'video/mp4',
+    m4v: 'video/mp4',
     mov: 'video/quicktime',
     mkv: 'video/x-matroska',
     webm: 'video/webm',
+    ogv: 'video/ogg',
+    avi: 'video/x-msvideo',
+    '3gp': 'video/3gpp',
     mp3: 'audio/mpeg',
     wav: 'audio/wav',
     m4a: 'audio/mp4',
+    aac: 'audio/aac',
+    ogg: 'audio/ogg',
+    oga: 'audio/ogg',
+    opus: 'audio/opus',
+    flac: 'audio/flac',
+    weba: 'audio/webm',
     zip: 'application/zip',
     tar: 'application/x-tar',
     gz: 'application/gzip',
@@ -255,6 +270,15 @@ export function guessMimeType(filename: string, fallback = 'application/octet-st
     iso: 'application/x-iso9660-image',
   };
   return map[ext] || fallback;
+}
+
+export function resolvePlaybackMimeType(item: DriveItem): string {
+  const fromExt = guessMimeType(item.name, '');
+  if (fromExt) return fromExt;
+  if (item.mimeType && item.mimeType !== 'application/octet-stream') {
+    return item.mimeType;
+  }
+  return 'application/octet-stream';
 }
 
 function createTelegramClient(
@@ -2502,6 +2526,243 @@ export async function downloadFileRangeFromDrive(
     end: start + Math.max(0, buffer.length - 1),
     totalSize,
   };
+}
+
+export interface StreamRangeHeadersInfo {
+  item: DriveItem;
+  status: 200 | 206 | 416;
+  start: number;
+  end: number;
+  totalSize: number;
+  contentLength: number;
+}
+
+function parseHttpByteRange(
+  rangeHeader: string | undefined,
+  totalSize: number
+): { hasRange: false } | { hasRange: true; satisfiable: false } | { hasRange: true; satisfiable: true; start: number; end: number } {
+  if (typeof rangeHeader !== 'string' || !rangeHeader.trim().toLowerCase().startsWith('bytes=')) {
+    return { hasRange: false };
+  }
+  const spec = rangeHeader.trim().slice(6).split(',')[0].trim();
+  if (!spec) return { hasRange: false };
+
+  // Suffix byte range: bytes=-16384 (last N bytes, commonly used for MP4 moov atoms)
+  const suffixMatch = /^-(\d+)$/.exec(spec);
+  if (suffixMatch) {
+    const suffixLen = Number.parseInt(suffixMatch[1], 10);
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0 || totalSize <= 0) {
+      return { hasRange: true, satisfiable: false };
+    }
+    const start = Math.max(0, totalSize - suffixLen);
+    return { hasRange: true, satisfiable: true, start, end: totalSize - 1 };
+  }
+
+  // Standard byte range: bytes=start-end or bytes=start-
+  const stdMatch = /^(\d+)-(\d*)$/.exec(spec);
+  if (!stdMatch) {
+    return { hasRange: false };
+  }
+  const start = Number.parseInt(stdMatch[1], 10);
+  if (!Number.isFinite(start) || start < 0 || start >= totalSize) {
+    return { hasRange: true, satisfiable: false };
+  }
+  const rawEnd = stdMatch[2] ? Number.parseInt(stdMatch[2], 10) : totalSize - 1;
+  if (!Number.isFinite(rawEnd) || rawEnd < start) {
+    return { hasRange: true, satisfiable: false };
+  }
+  const end = Math.min(rawEnd, totalSize - 1);
+  return { hasRange: true, satisfiable: true, start, end };
+}
+
+async function streamTelegramMessageSlice(
+  session: ActiveSession,
+  msg: Api.Message,
+  start: number,
+  neededBytes: number,
+  onChunk: (chunk: Buffer) => Promise<void>,
+  isAborted: () => boolean
+): Promise<number> {
+  if (neededBytes <= 0 || isAborted()) return 0;
+
+  const alignedOffset = Math.floor(start / 4096) * 4096;
+  const skipPrefix = start - alignedOffset;
+  let sent = 0;
+  let skipped = 0;
+
+  const iter = session.client.iterDownload({
+    file: msg.media!,
+    offset: helpers.returnBigInt(alignedOffset),
+    requestSize: 512 * 1024,
+  });
+
+  for await (const rawChunk of iter) {
+    if (isAborted()) break;
+    let chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+    if (skipped < skipPrefix) {
+      const toSkip = Math.min(chunk.length, skipPrefix - skipped);
+      chunk = chunk.subarray(toSkip);
+      skipped += toSkip;
+    }
+    if (chunk.length === 0) continue;
+
+    const remaining = neededBytes - sent;
+    if (chunk.length > remaining) {
+      chunk = chunk.subarray(0, remaining);
+    }
+
+    await onChunk(chunk);
+    sent += chunk.length;
+    if (sent >= neededBytes || isAborted()) break;
+  }
+
+  return sent;
+}
+
+/**
+ * Streams file bytes directly from Telegram MTProto to an HTTP response without buffering
+ * the entire file in RAM. Supports RFC 7233 partial ranges (including suffix ranges for MP4
+ * seeking), HEAD metadata requests, multi-part (>1.9 GiB) files, and immediate abort on seek/close.
+ */
+export async function streamFileFromDrive(
+  session: ActiveSession,
+  itemId: string,
+  options: {
+    rangeHeader?: string;
+    headOnly?: boolean;
+    isAborted: () => boolean;
+    onHeaders: (info: StreamRangeHeadersInfo) => void;
+    onChunk: (chunk: Buffer) => Promise<void>;
+  }
+): Promise<void> {
+  const item = session.index.items.find((entry) => entry.id === itemId && entry.type === 'file');
+  if (!item) {
+    throw new Error('File not found in Telegram Drive.');
+  }
+
+  // Case 1: Multi-part (>1.9 GiB) chunked Telegram files
+  if (item.parts && item.parts.length > 1) {
+    const totalSize = item.size > 0 ? item.size : item.parts.reduce((acc, p) => acc + p.size, 0);
+    if (totalSize === 0) {
+      options.onHeaders({ item, status: 200, start: 0, end: 0, totalSize: 0, contentLength: 0 });
+      return;
+    }
+
+    const parsed = parseHttpByteRange(options.rangeHeader, totalSize);
+    if (parsed.hasRange && !parsed.satisfiable) {
+      options.onHeaders({ item, status: 416, start: 0, end: 0, totalSize, contentLength: 0 });
+      return;
+    }
+
+    const start = parsed.hasRange ? parsed.start : 0;
+    const end = parsed.hasRange ? parsed.end : totalSize - 1;
+    const contentLength = end - start + 1;
+    options.onHeaders({
+      item,
+      status: parsed.hasRange ? 206 : 200,
+      start,
+      end,
+      totalSize,
+      contentLength,
+    });
+
+    if (options.headOnly || options.isAborted()) return;
+
+    const entity = resolveChatEntity(session, item.telegramChatId);
+    let cursor = start;
+    while (cursor <= end && !options.isAborted()) {
+      const part = item.parts.find((p) => cursor >= p.offset && cursor < p.offset + p.size);
+      if (!part) break;
+      const localStart = cursor - part.offset;
+      const localEnd = Math.min(part.size - 1, end - part.offset);
+      const localNeed = localEnd - localStart + 1;
+
+      const msgs = await session.client.getMessages(entity, { ids: [part.messageId] });
+      const partMsg = msgs[0];
+      if (!partMsg || !partMsg.media) {
+        throw new Error('Underlying Telegram file part is no longer available.');
+      }
+      const streamed = await streamTelegramMessageSlice(
+        session,
+        partMsg,
+        localStart,
+        localNeed,
+        options.onChunk,
+        options.isAborted
+      );
+      if (streamed === 0) break;
+      cursor += streamed;
+    }
+    return;
+  }
+
+  // Case 2: Single Telegram message (Document or compressed Photo)
+  const { msg } = await fetchTelegramFileMessage(session, itemId);
+
+  if (msg.media instanceof Api.MessageMediaPhoto) {
+    const data = await session.client.downloadMedia(msg, {});
+    const full = Buffer.isBuffer(data) ? data : Buffer.from(data || '');
+    const totalSize = full.length;
+    if (totalSize === 0) {
+      options.onHeaders({ item, status: 200, start: 0, end: 0, totalSize: 0, contentLength: 0 });
+      return;
+    }
+    const parsed = parseHttpByteRange(options.rangeHeader, totalSize);
+    if (parsed.hasRange && !parsed.satisfiable) {
+      options.onHeaders({ item, status: 416, start: 0, end: 0, totalSize, contentLength: 0 });
+      return;
+    }
+    const start = parsed.hasRange ? parsed.start : 0;
+    const end = parsed.hasRange ? parsed.end : totalSize - 1;
+    const slice = full.subarray(start, end + 1);
+    options.onHeaders({
+      item,
+      status: parsed.hasRange ? 206 : 200,
+      start,
+      end,
+      totalSize,
+      contentLength: slice.length,
+    });
+    if (!options.headOnly && !options.isAborted() && slice.length > 0) {
+      await options.onChunk(slice);
+    }
+    return;
+  }
+
+  let totalSize = item.size;
+  if (msg.media instanceof Api.MessageMediaDocument && msg.media.document instanceof Api.Document) {
+    const docSize = Number(msg.media.document.size ?? 0);
+    if (docSize > 0 && item.size > 0) {
+      totalSize = docSize;
+    }
+  }
+
+  if (totalSize === 0) {
+    options.onHeaders({ item, status: 200, start: 0, end: 0, totalSize: 0, contentLength: 0 });
+    return;
+  }
+
+  const parsed = parseHttpByteRange(options.rangeHeader, totalSize);
+  if (parsed.hasRange && !parsed.satisfiable) {
+    options.onHeaders({ item, status: 416, start: 0, end: 0, totalSize, contentLength: 0 });
+    return;
+  }
+
+  const start = parsed.hasRange ? parsed.start : 0;
+  const end = parsed.hasRange ? parsed.end : totalSize - 1;
+  const contentLength = end - start + 1;
+  options.onHeaders({
+    item,
+    status: parsed.hasRange ? 206 : 200,
+    start,
+    end,
+    totalSize,
+    contentLength,
+  });
+
+  if (options.headOnly || options.isAborted()) return;
+
+  await streamTelegramMessageSlice(session, msg, start, contentLength, options.onChunk, options.isAborted);
 }
 
 function isDescendant(items: DriveItem[], ancestorId: string, candidateId: string | null): boolean {

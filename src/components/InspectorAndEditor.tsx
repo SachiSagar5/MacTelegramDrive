@@ -2,8 +2,10 @@ import React, { useEffect, useState } from 'react';
 import {
   Download,
   Edit3,
+  Eye,
   FolderInput,
   Maximize2,
+  Play,
   Save,
   Star,
   Trash2,
@@ -18,6 +20,7 @@ import {
   isEditableTextFile,
   isPreviewableAudio,
   isPreviewableImage,
+  isPreviewableMedia,
   isPreviewablePdf,
   isPreviewableVideo,
 } from '../utils/format';
@@ -26,8 +29,10 @@ import { DriveItemIcon } from './FileIcons';
 interface InspectorPanelProps {
   item: DriveItem | null;
   allItems: DriveItem[];
+  getDirectStreamUrl: (item: DriveItem) => string | null;
   loadFileBlob: (item: DriveItem) => Promise<Blob>;
   onOpenEditor: (item: DriveItem) => void;
+  onOpenPreview: (item: DriveItem) => void;
   onDownload: (item: DriveItem) => void;
   onRename: (item: DriveItem) => void;
   onMove: (item: DriveItem) => void;
@@ -39,8 +44,10 @@ interface InspectorPanelProps {
 export function InspectorPanel({
   item,
   allItems,
+  getDirectStreamUrl,
   loadFileBlob,
   onOpenEditor,
+  onOpenPreview,
   onDownload,
   onRename,
   onMove,
@@ -59,17 +66,25 @@ export function InspectorPanel({
     setPreviewUrl(null);
     setTextPreview(null);
     setPreviewError(null);
+    setLoadingPreview(false);
 
     if (!item || item.type !== 'file') return;
 
     const shouldLoadText = isEditableTextFile(item);
-    const shouldLoadMedia =
-      isPreviewableImage(item) ||
-      isPreviewableAudio(item) ||
-      isPreviewableVideo(item) ||
-      isPreviewablePdf(item);
+    const shouldLoadMedia = isPreviewableMedia(item);
 
     if (!shouldLoadText && !shouldLoadMedia) return;
+
+    // Stream images, audio, video, and PDFs directly from Telegram via HTTP Range requests (never download whole file!)
+    if (shouldLoadMedia && !shouldLoadText) {
+      const directUrl = getDirectStreamUrl(item);
+      if (directUrl) {
+        setPreviewUrl(directUrl);
+        return () => {
+          active = false;
+        };
+      }
+    }
 
     setLoadingPreview(true);
     loadFileBlob(item)
@@ -110,6 +125,8 @@ export function InspectorPanel({
   }
 
   const editable = isEditableTextFile(item);
+  const previewableMedia = isPreviewableMedia(item);
+  const isPlayableStream = isPreviewableVideo(item) || isPreviewableAudio(item);
 
   return (
     <aside className="w-80 shrink-0 flex flex-col bg-[#FAFAFB] dark:bg-[#17181C] border-l border-[#E5E7EB] dark:border-[#2A2C32] overflow-y-auto">
@@ -126,7 +143,7 @@ export function InspectorPanel({
       </div>
 
       <div className="p-4 space-y-5">
-        {/* Preview container */}
+        {/* Direct-streaming preview container */}
         <div className="rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] overflow-hidden">
           {loadingPreview ? (
             <div className="h-44 flex items-center justify-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
@@ -138,24 +155,67 @@ export function InspectorPanel({
               <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF]">{previewError}</p>
             </div>
           ) : previewUrl && isPreviewableImage(item) ? (
-            <img
-              src={previewUrl}
-              alt={item.name}
-              className="w-full max-h-52 object-contain bg-[#F3F4F6] dark:bg-[#141518]"
-            />
+            <div className="relative group">
+              <img
+                key={previewUrl}
+                src={previewUrl}
+                alt={item.name}
+                loading="lazy"
+                onClick={() => onOpenPreview(item)}
+                onError={() => setPreviewError('Image preview unavailable')}
+                className="w-full max-h-52 object-contain bg-[#F3F4F6] dark:bg-[#141518] cursor-pointer"
+              />
+              <button
+                type="button"
+                onClick={() => onOpenPreview(item)}
+                className="absolute top-2 right-2 inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-black/65 text-white opacity-0 group-hover:opacity-100 transition-opacity"
+              >
+                <Maximize2 className="w-3 h-3" />
+                <span>QuickLook</span>
+              </button>
+            </div>
           ) : previewUrl && isPreviewableVideo(item) ? (
-            <video src={previewUrl} controls className="w-full max-h-52 bg-black" />
+            <div className="relative group bg-black">
+              <video
+                key={previewUrl}
+                src={previewUrl}
+                controls
+                playsInline
+                preload="metadata"
+                className="w-full max-h-52 bg-black"
+              />
+              <button
+                type="button"
+                onClick={() => onOpenPreview(item)}
+                title="Open in full player"
+                className="absolute top-2 right-2 inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-black/70 text-white opacity-0 group-hover:opacity-100 transition-opacity"
+              >
+                <Maximize2 className="w-3 h-3" />
+                <span>Expand</span>
+              </button>
+            </div>
           ) : previewUrl && isPreviewableAudio(item) ? (
             <div className="p-4 flex flex-col items-center gap-3">
               <DriveItemIcon item={item} size="lg" />
-              <audio src={previewUrl} controls className="w-full" />
+              <audio key={previewUrl} src={previewUrl} controls preload="metadata" className="w-full" />
             </div>
           ) : previewUrl && isPreviewablePdf(item) ? (
-            <iframe
-              src={previewUrl}
-              title={item.name}
-              className="w-full h-52 border-0 bg-white"
-            />
+            <div className="relative group">
+              <iframe
+                key={previewUrl}
+                src={previewUrl}
+                title={item.name}
+                className="w-full h-52 border-0 bg-white"
+              />
+              <button
+                type="button"
+                onClick={() => onOpenPreview(item)}
+                className="absolute top-2 right-2 inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-white/95 dark:bg-[#1C1D21]/95 border border-[#E5E7EB] dark:border-[#2A2C32] text-[#111827] dark:text-[#F3F4F6] hover:border-[#007AFF]"
+              >
+                <Maximize2 className="w-3 h-3" />
+                <span>Open</span>
+              </button>
+            </div>
           ) : textPreview !== null ? (
             <div className="relative">
               <pre className="p-3 text-[11px] leading-relaxed font-mono text-[#374151] dark:text-[#D1D5DB] max-h-52 overflow-auto whitespace-pre-wrap break-words">
@@ -198,6 +258,16 @@ export function InspectorPanel({
                 >
                   <Edit3 className="w-3.5 h-3.5" />
                   <span>Edit File</span>
+                </button>
+              )}
+              {!editable && previewableMedia && (
+                <button
+                  type="button"
+                  onClick={() => onOpenPreview(item)}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] rounded-md transition-colors whitespace-nowrap"
+                >
+                  {isPlayableStream ? <Play className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  <span>{isPlayableStream ? 'Play Stream' : 'QuickLook'}</span>
                 </button>
               )}
               {item.type === 'file' && (
