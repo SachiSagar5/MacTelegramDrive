@@ -1,0 +1,6 @@
+{
+  "name": "TeleMount — macOS Telegram Drive",
+  "description": "Mount and sync your Telegram cloud storage as a macOS-style drive with folder organization, inline file editing, and Finder WebDAV mounting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
