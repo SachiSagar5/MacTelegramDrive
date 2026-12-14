@@ -1,0 +1,40 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "telemount-drive",
+  "main": "cloudflare/worker.mjs",
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "containers": [
+    {
+      "class_name": "TeleMountContainer",
+      "image": "./Dockerfile",
+      "max_instances": 1,
+      "instance_type": "standard-1"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "TELEMOUNT_CONTAINER",
+        "class_name": "TeleMountContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["TeleMountContainer"]
+    }
+  ],
+  "vars": {
+    "NODE_ENV": "production",
+    // Set to your deployed Workers URL or custom domain (e.g. https://drive.yourdomain.com)
+    "APP_URL": "https://telemount-drive.<your-subdomain>.workers.dev"
+  }
+  // Configure secrets via Wrangler CLI (never commit secrets in this file):
+  //   npx wrangler secret put TELEGRAM_API_ID
+  //   npx wrangler secret put TELEGRAM_API_HASH
+}

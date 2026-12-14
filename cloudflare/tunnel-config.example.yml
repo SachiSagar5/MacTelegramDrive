@@ -1,0 +1,14 @@
+# Example Cloudflare Tunnel configuration for self-hosting TeleMount on macOS or a VPS.
+# Copy to ~/.cloudflared/config.yml and replace placeholders with your tunnel ID and domain.
+# Run with: cloudflared tunnel run telemount
+
+tunnel: YOUR_CLOUDFLARE_TUNNEL_UUID
+credentials-file: /Users/YOUR_MAC_USER/.cloudflared/YOUR_CLOUDFLARE_TUNNEL_UUID.json
+
+ingress:
+  - hostname: drive.yourdomain.com
+    service: http://localhost:3000
+    originRequest:
+      noTLSVerify: false
+      connectTimeout: 30s
+  - service: http_status:404
