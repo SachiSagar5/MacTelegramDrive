@@ -1,8 +1,17 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import { createRequire } from 'module';
 import os from 'os';
 import path from 'path';
-import { Api, TelegramClient, sessions, client as tgClientLib, helpers } from 'telegram';
+import {
+  Api,
+  TelegramClient,
+  sessions,
+  client as tgClientLib,
+  helpers,
+  extensions,
+  errors as tgErrors,
+} from 'telegram';
 import type {
   DriveIndex,
   DriveItem,
@@ -12,22 +21,88 @@ import type {
   WebDavMountInfo,
 } from '../src/types/drive.ts';
 
+const require = createRequire(import.meta.url);
+const { ConnectionTCPFull, ConnectionTCPObfuscated } = require('telegram/network/connection') as {
+  ConnectionTCPFull: new (...args: unknown[]) => unknown;
+  ConnectionTCPObfuscated: new (...args: unknown[]) => unknown;
+};
+
 const { StringSession } = sessions;
 const { CustomFile } = tgClientLib.uploads;
+const { PromisedNetSockets, PromisedWebSockets } = extensions;
+
+type TelegramTransport = 'tcp443' | 'wss';
+
+const TELEGRAM_IPV4_DCS: Record<number, string> = {
+  1: '149.154.175.53',
+  2: '149.154.167.51',
+  3: '149.154.175.100',
+  4: '149.154.167.91',
+  5: '91.108.56.130',
+};
+
+const TELEGRAM_WSS_DCS: Record<number, string> = {
+  1: 'pluto.web.telegram.org',
+  2: 'venus.web.telegram.org',
+  3: 'aurora.web.telegram.org',
+  4: 'vesta.web.telegram.org',
+  5: 'flora.web.telegram.org',
+};
 
 const DRIVE_CHANNEL_TITLE = 'TeleMount Drive';
 const INDEX_CAPTION_TAG = '#telemount-index-v1';
 const INDEX_FILENAME = 'telemount-index.json';
 const PENDING_LOGIN_TTL_MS = 10 * 60 * 1000;
+const PENDING_QR_TTL_MS = 5 * 60 * 1000;
 const UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks (resumable, Cloud Run friendly)
 const UPLOAD_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours resume window
 const UPLOAD_TMP_DIR = path.resolve(os.tmpdir(), 'telemount-uploads');
+const PERSISTED_SESSIONS_FILE = path.resolve(os.tmpdir(), 'telemount-sessions.enc.json');
+
+export class TelegramAuthError extends Error {
+  code: string;
+  floodSeconds?: number;
+  suggestQr?: boolean;
+
+  constructor(message: string, opts: { code?: string; floodSeconds?: number; suggestQr?: boolean } = {}) {
+    super(message);
+    this.name = 'TelegramAuthError';
+    this.code = opts.code ?? 'TELEGRAM_AUTH_ERROR';
+    this.floodSeconds = opts.floodSeconds;
+    this.suggestQr = opts.suggestQr;
+  }
+}
 
 interface PendingLogin {
   client: TelegramClient;
   phoneNumber: string;
   phoneCodeHash: string;
   createdAt: number;
+}
+
+interface PendingQrLogin {
+  qrFlowId: string;
+  client: TelegramClient;
+  transport: TelegramTransport;
+  dcId: number;
+  qrUrl: string;
+  expires: number;
+  createdAt: number;
+  lastCheckedAt: number;
+  updateReceived: boolean;
+  needsPassword: boolean;
+  inFlightCheck: Promise<void> | null;
+  authorizedSession: ActiveSession | null;
+  error: string | null;
+}
+
+interface PersistedSessionRecord {
+  token: string;
+  sessionString: string;
+  transport: TelegramTransport;
+  webdavUser: string;
+  webdavPass: string;
+  savedAt: string;
 }
 
 export interface ActiveSession {
@@ -62,7 +137,9 @@ interface ResumableUploadRecord {
 }
 
 const pendingLogins = new Map<string, PendingLogin>();
+const pendingQrLogins = new Map<string, PendingQrLogin>();
 const activeSessions = new Map<string, ActiveSession>();
+const sessionRestorePromises = new Map<string, Promise<ActiveSession | null>>();
 const uploadRecords = new Map<string, ResumableUploadRecord>();
 
 function ensureUploadTmpDir(): void {
@@ -172,14 +249,435 @@ export function guessMimeType(filename: string, fallback = 'application/octet-st
   return map[ext] || fallback;
 }
 
+function createTelegramClient(
+  cfg: { apiId: number; apiHash: string },
+  options: { dcId?: number; transport?: TelegramTransport; sessionString?: string; forAuth?: boolean } = {}
+): TelegramClient {
+  const dcId = options.dcId && TELEGRAM_IPV4_DCS[options.dcId] ? options.dcId : 4;
+  const transport: TelegramTransport = options.transport ?? 'wss';
+  const session = new StringSession(options.sessionString ?? '');
+
+  if (!options.sessionString) {
+    if (transport === 'wss') {
+      session.setDC(dcId, TELEGRAM_WSS_DCS[dcId] ?? TELEGRAM_WSS_DCS[4], 443);
+    } else {
+      session.setDC(dcId, TELEGRAM_IPV4_DCS[dcId] ?? TELEGRAM_IPV4_DCS[4], 443);
+    }
+  }
+
+  const isAuth = Boolean(options.forAuth);
+  const client = new TelegramClient(session, cfg.apiId, cfg.apiHash, {
+    connectionRetries: isAuth ? 2 : 4,
+    reconnectRetries: isAuth ? 0 : 5,
+    autoReconnect: !isAuth,
+    requestRetries: 5,
+    retryDelay: 1000,
+    timeout: isAuth ? 10 : 15,
+    floodSleepThreshold: 15,
+    useIPV6: false,
+    useWSS: true, // Always port 443; WSS uses TLS WebSocket endpoints (*.web.telegram.org)
+    connection: (transport === 'wss' ? ConnectionTCPObfuscated : ConnectionTCPFull) as never,
+    networkSocket: (transport === 'wss' ? PromisedWebSockets : PromisedNetSockets) as never,
+    deviceModel: 'MacBook Pro',
+    systemVersion: 'macOS 15.0',
+    appVersion: '1.4.0',
+    langCode: 'en',
+    systemLangCode: 'en',
+  });
+
+  // Ensure DC lookups work reliably on both WSS (valid TLS hostnames) and TCP443 (skip mediaOnly/CDN)
+  const originalGetDC = client.getDC.bind(client);
+  client.getDC = async (targetDcId: number, downloadDC = false, web = false) => {
+    if (transport === 'wss' || web) {
+      return originalGetDC(targetDcId, downloadDC, true);
+    }
+    try {
+      const internalClient = client as unknown as {
+        _config?: { dcOptions?: Array<{ id: number; ipAddress: string; ipv6?: boolean; mediaOnly?: boolean; cdn?: boolean }> };
+      };
+      if (!internalClient._config) {
+        internalClient._config = (await client.invoke(new Api.help.GetConfig())) as unknown as {
+          dcOptions?: Array<{ id: number; ipAddress: string; ipv6?: boolean; mediaOnly?: boolean; cdn?: boolean }>;
+        };
+      }
+      const optionsList = internalClient._config?.dcOptions ?? [];
+      const preferred = optionsList.find(
+        (dc) => dc.id === targetDcId && !dc.ipv6 && !dc.cdn && (downloadDC ? true : !dc.mediaOnly)
+      );
+      if (preferred) {
+        return { id: preferred.id, ipAddress: preferred.ipAddress, port: 443 };
+      }
+    } catch {
+      // Fall back to canonical DC IPv4 map below
+    }
+    const fallbackIp = TELEGRAM_IPV4_DCS[targetDcId];
+    if (fallbackIp) {
+      return { id: targetDcId, ipAddress: fallbackIp, port: 443 };
+    }
+    return originalGetDC(targetDcId, downloadDC, web);
+  };
+
+  return client;
+}
+
+interface ParsedTelegramError {
+  code: string;
+  message: string;
+  retryable: boolean;
+  migrateDc?: number;
+  floodSeconds?: number;
+}
+
+function formatWaitDuration(seconds: number): string {
+  if (seconds < 60) return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  const mins = Math.ceil(seconds / 60);
+  if (mins < 60) return `${mins} minute${mins === 1 ? '' : 's'}`;
+  const hrs = Math.ceil(mins / 60);
+  return `${hrs} hour${hrs === 1 ? '' : 's'}`;
+}
+
+function parseTelegramAuthError(err: unknown): ParsedTelegramError {
+  if (
+    err instanceof tgErrors.PhoneMigrateError ||
+    err instanceof tgErrors.NetworkMigrateError ||
+    err instanceof tgErrors.UserMigrateError
+  ) {
+    const newDc = Number(err.newDc);
+    if (Number.isInteger(newDc) && newDc >= 1 && newDc <= 5) {
+      return {
+        code: `DC_MIGRATE_${newDc}`,
+        message: `Switching to Telegram data center ${newDc}.`,
+        retryable: true,
+        migrateDc: newDc,
+      };
+    }
+  }
+
+  if (err instanceof tgErrors.FloodWaitError || err instanceof tgErrors.FloodTestPhoneWaitError) {
+    const secs = Math.max(1, Number(err.seconds) || 60);
+    return {
+      code: `FLOOD_WAIT_${secs}`,
+      message: `Telegram rate-limited login attempts for this phone number. Please wait ${formatWaitDuration(secs)} and try again.`,
+      retryable: false,
+      floodSeconds: secs,
+    };
+  }
+
+  const rawCode =
+    typeof err === 'object' && err !== null && 'errorMessage' in err && typeof (err as { errorMessage?: unknown }).errorMessage === 'string'
+      ? (err as { errorMessage: string }).errorMessage
+      : '';
+  const rawMessage = err instanceof Error ? err.message : String(err ?? 'Unknown Telegram error');
+  const upper = `${rawCode} ${rawMessage}`.toUpperCase();
+
+  const migrateMatch = upper.match(/(?:PHONE|NETWORK|USER)_MIGRATE_(\d+)/);
+  if (migrateMatch) {
+    const newDc = Number.parseInt(migrateMatch[1], 10);
+    if (newDc >= 1 && newDc <= 5) {
+      return {
+        code: migrateMatch[0],
+        message: `Switching to Telegram data center ${newDc}.`,
+        retryable: true,
+        migrateDc: newDc,
+      };
+    }
+  }
+
+  const floodMatch = upper.match(/FLOOD_WAIT_(\d+)/);
+  if (floodMatch) {
+    const secs = Math.max(1, Number.parseInt(floodMatch[1], 10));
+    return {
+      code: `FLOOD_WAIT_${secs}`,
+      message: `Telegram rate-limited login attempts for this phone number. Please wait ${formatWaitDuration(secs)} and try again.`,
+      retryable: false,
+      floodSeconds: secs,
+    };
+  }
+
+  if (upper.includes('PHONE_NUMBER_INVALID')) {
+    return {
+      code: 'PHONE_NUMBER_INVALID',
+      message: 'Telegram rejected this phone number. Include your country code (for example, +1 415 555 0199).',
+      retryable: false,
+    };
+  }
+  if (upper.includes('PHONE_NUMBER_BANNED')) {
+    return {
+      code: 'PHONE_NUMBER_BANNED',
+      message: 'This phone number is restricted or banned by Telegram.',
+      retryable: false,
+    };
+  }
+  if (upper.includes('PHONE_NUMBER_FLOOD') || upper.includes('PHONE_PASSWORD_FLOOD')) {
+    return {
+      code: 'PHONE_NUMBER_FLOOD',
+      message: 'Too many recent Telegram login attempts for this number. Please wait before trying again.',
+      retryable: false,
+    };
+  }
+  if (upper.includes('PHONE_NUMBER_UNOCCUPIED')) {
+    return {
+      code: 'PHONE_NUMBER_UNOCCUPIED',
+      message: 'No existing Telegram account was found for this phone number. Register in the Telegram mobile app first.',
+      retryable: false,
+    };
+  }
+  if (upper.includes('API_ID_INVALID') || upper.includes('API_ID_PUBLISHED_FLOOD')) {
+    return {
+      code: rawCode || 'API_ID_INVALID',
+      message:
+        'Telegram rejected the server API credentials. Verify TELEGRAM_API_ID and TELEGRAM_API_HASH in Settings → Secrets.',
+      retryable: false,
+    };
+  }
+  if (upper.includes('SEND_CODE_UNAVAILABLE')) {
+    return {
+      code: 'SEND_CODE_UNAVAILABLE',
+      message: 'Telegram cannot deliver a login code to this number right now. Open your Telegram app and try again shortly.',
+      retryable: false,
+    };
+  }
+  if (upper.includes('PHONE_CODE_INVALID')) {
+    return {
+      code: 'PHONE_CODE_INVALID',
+      message: 'Incorrect verification code. Check the latest message from Telegram and try again.',
+      retryable: false,
+    };
+  }
+  if (upper.includes('PHONE_CODE_EXPIRED')) {
+    return {
+      code: 'PHONE_CODE_EXPIRED',
+      message: 'That verification code has expired. Request a new code and try again.',
+      retryable: false,
+    };
+  }
+  if (upper.includes('PHONE_CODE_EMPTY')) {
+    return {
+      code: 'PHONE_CODE_EMPTY',
+      message: 'Please enter the numeric verification code sent to your Telegram app.',
+      retryable: false,
+    };
+  }
+  if (upper.includes('PASSWORD_HASH_INVALID')) {
+    return {
+      code: 'PASSWORD_HASH_INVALID',
+      message: 'Incorrect Telegram two-step verification (2FA) password.',
+      retryable: false,
+    };
+  }
+
+  const isTransient =
+    upper.includes('AUTH_RESTART') ||
+    upper.includes('RPC_CALL_FAIL') ||
+    upper.includes('RPC_MCGET_FAIL') ||
+    upper.includes('CONNECTION_NOT_INITED') ||
+    upper.includes('WORKER_BUSY_TOO_LONG_RETRY') ||
+    upper.includes('TIMEOUT') ||
+    upper.includes('ETIMEDOUT') ||
+    upper.includes('ECONNRESET') ||
+    upper.includes('ECONNREFUSED') ||
+    upper.includes('EPIPE') ||
+    upper.includes('SOCKET') ||
+    upper.includes('NOT CONNECTED') ||
+    upper.includes('REQUEST WAS UNSUCCESSFUL');
+
+  const detail = (rawCode || rawMessage || 'connection error').slice(0, 140);
+  return {
+    code: rawCode || 'TELEGRAM_ERROR',
+    message: isTransient
+      ? `Telegram connection error (${detail}). Please retry in a moment.`
+      : rawMessage,
+    retryable: isTransient,
+  };
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function destroyClientSafely(client: TelegramClient | null): Promise<void> {
+  if (!client) return;
+  await client.destroy().catch(() => client.disconnect().catch(() => undefined));
+}
+
+async function sendRawMtprotoRequest<T>(client: TelegramClient, request: Api.AnyRequest): Promise<T> {
+  const internal = client as unknown as {
+    _sender?: { send: (req: Api.AnyRequest) => Promise<T> };
+    _connectedDeferred?: { promise: Promise<void> };
+  };
+  if (internal._connectedDeferred) {
+    await internal._connectedDeferred.promise;
+  }
+  if (!internal._sender) {
+    throw new Error('CONNECTION_NOT_INITED');
+  }
+  return await internal._sender.send(request);
+}
+
+function getSessionEncryptionKey(): Buffer | null {
+  const cfg = getTelegramEnvConfig();
+  if (!cfg) return null;
+  return crypto.createHash('sha256').update(`telemount-session-v1:${cfg.apiId}:${cfg.apiHash}`).digest();
+}
+
+function readPersistedSessions(): Record<string, PersistedSessionRecord> {
+  const key = getSessionEncryptionKey();
+  if (!key || !fs.existsSync(PERSISTED_SESSIONS_FILE)) return {};
+  try {
+    const raw = fs.readFileSync(PERSISTED_SESSIONS_FILE, 'utf8');
+    const payload = JSON.parse(raw) as { iv?: string; tag?: string; data?: string };
+    if (!payload.iv || !payload.tag || !payload.data) return {};
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'hex'));
+    decipher.setAuthTag(Buffer.from(payload.tag, 'hex'));
+    const decrypted = Buffer.concat([decipher.update(Buffer.from(payload.data, 'hex')), decipher.final()]).toString(
+      'utf8'
+    );
+    const parsed = JSON.parse(decrypted) as Record<string, PersistedSessionRecord>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedSessions(records: Record<string, PersistedSessionRecord>): void {
+  const key = getSessionEncryptionKey();
+  if (!key) return;
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const plaintext = Buffer.from(JSON.stringify(records), 'utf8');
+    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const out = JSON.stringify({
+      iv: iv.toString('hex'),
+      tag: tag.toString('hex'),
+      data: encrypted.toString('hex'),
+    });
+    fs.writeFileSync(PERSISTED_SESSIONS_FILE, out, { mode: 0o600 });
+  } catch {
+    // Non-fatal if temp filesystem is read-only
+  }
+}
+
+function persistSessionRecord(session: ActiveSession, transport: TelegramTransport): void {
+  try {
+    const savedSession = session.client.session.save();
+    if (typeof savedSession !== 'string' || !savedSession) return;
+    const all = readPersistedSessions();
+    all[session.token] = {
+      token: session.token,
+      sessionString: savedSession,
+      transport,
+      webdavUser: session.webdavUser,
+      webdavPass: session.webdavPass,
+      savedAt: new Date().toISOString(),
+    };
+    writePersistedSessions(all);
+  } catch {
+    // Non-fatal
+  }
+}
+
+function removePersistedSessionRecord(token: string): void {
+  const all = readPersistedSessions();
+  if (token in all) {
+    delete all[token];
+    writePersistedSessions(all);
+  }
+}
+
 function cleanupExpiredPendingLogins(): void {
   const now = Date.now();
   for (const [id, pending] of pendingLogins.entries()) {
     if (now - pending.createdAt > PENDING_LOGIN_TTL_MS) {
-      pending.client.disconnect().catch(() => undefined);
+      destroyClientSafely(pending.client).catch(() => undefined);
       pendingLogins.delete(id);
     }
   }
+  for (const [id, qr] of pendingQrLogins.entries()) {
+    if (now - qr.createdAt > PENDING_QR_TTL_MS) {
+      if (!qr.authorizedSession) {
+        destroyClientSafely(qr.client).catch(() => undefined);
+      }
+      pendingQrLogins.delete(id);
+    }
+  }
+}
+
+async function finalizeAuthorizedSession(
+  client: TelegramClient,
+  options: {
+    fallbackPhone?: string;
+    transport?: TelegramTransport;
+    existingToken?: string;
+    existingWebdavUser?: string;
+    existingWebdavPass?: string;
+  } = {}
+): Promise<ActiveSession> {
+  const me = await client.getMe();
+  const { storageEntity, storageChannelId, storageTitle } = await resolveOrCreateStorageChannel(client);
+
+  const account: TelegramAccountInfo = {
+    id: String(me.id),
+    firstName: 'firstName' in me && me.firstName ? me.firstName : 'Telegram',
+    lastName: 'lastName' in me && me.lastName ? me.lastName : '',
+    username: 'username' in me && me.username ? me.username : '',
+    phone: 'phone' in me && me.phone ? `+${me.phone}` : options.fallbackPhone || '',
+    storageTitle,
+  };
+
+  const token = options.existingToken || crypto.randomBytes(32).toString('hex');
+  const webdavUser = options.existingWebdavUser || `tg_${crypto.randomBytes(6).toString('hex')}`;
+  const webdavPass = options.existingWebdavPass || crypto.randomBytes(16).toString('hex');
+
+  const chatEntities = new Map<string, Api.TypeEntityLike>();
+  chatEntities.set('me', 'me');
+  if (storageChannelId) {
+    chatEntities.set(storageChannelId, storageEntity);
+  }
+
+  const session: ActiveSession = {
+    token,
+    client,
+    account,
+    storageEntity,
+    storageChannelId,
+    chatEntities,
+    indexMessageId: null,
+    index: {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      items: [],
+    },
+    webdavUser,
+    webdavPass,
+    lastSyncedAt: new Date().toISOString(),
+  };
+
+  // Enable bounded auto-reconnect now that the client is authenticated
+  const internalClient = client as unknown as {
+    _autoReconnect?: boolean;
+    _reconnectRetries?: number;
+    _sender?: { _autoReconnect?: boolean; _reconnectRetries?: number };
+  };
+  internalClient._autoReconnect = true;
+  internalClient._reconnectRetries = 5;
+  if (internalClient._sender) {
+    internalClient._sender._autoReconnect = true;
+    internalClient._sender._reconnectRetries = 5;
+  }
+
+  try {
+    await loadAndReconcileIndex(session);
+  } catch (err: unknown) {
+    console.warn(
+      '[TeleMount] Initial drive index sync warning (continuing login):',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+  activeSessions.set(token, session);
+  persistSessionRecord(session, options.transport ?? 'wss');
+  return session;
 }
 
 export async function startPhoneLogin(rawPhone: string): Promise<{
@@ -198,38 +696,467 @@ export async function startPhoneLogin(rawPhone: string): Promise<{
     throw new Error('Please enter a valid international phone number (for example, +1 415 555 0199).');
   }
 
-  const client = new TelegramClient(new StringSession(''), cfg.apiId, cfg.apiHash, {
-    connectionRetries: 5,
-  });
-  await client.connect();
+  // Prefer TLS WebSocket (wss://*.web.telegram.org:443) first for Cloud Run reliability, falling back to TCPFull:443
+  const transports: TelegramTransport[] = ['wss', 'tcp443'];
+  let currentDc = 4;
+  let lastParsedError: ParsedTelegramError | null = null;
 
-  const result = await client.invoke(
-    new Api.auth.SendCode({
-      phoneNumber,
-      apiId: cfg.apiId,
-      apiHash: cfg.apiHash,
-      settings: new Api.CodeSettings({}),
-    })
-  );
+  for (const transport of transports) {
+    const visitedDcs = new Set<number>();
+    let transientAttempts = 0;
 
-  if (!('phoneCodeHash' in result)) {
-    await client.disconnect().catch(() => undefined);
-    throw new Error('Telegram returned an unexpected authentication challenge.');
+    while (transientAttempts < 2) {
+      let client: TelegramClient | null = null;
+      try {
+        client = createTelegramClient(cfg, { dcId: currentDc, transport, forAuth: true });
+        await client.connect();
+
+        let result: Api.auth.TypeSentCode;
+        try {
+          result = await sendRawMtprotoRequest<Api.auth.TypeSentCode>(
+            client,
+            new Api.auth.SendCode({
+              phoneNumber,
+              apiId: cfg.apiId,
+              apiHash: cfg.apiHash,
+              settings: new Api.CodeSettings({}),
+            })
+          );
+        } catch (firstErr: unknown) {
+          const parsedFirst = parseTelegramAuthError(firstErr);
+          // Honor short FLOOD_WAIT (<= 10s) once on the exact same connected auth key
+          if (parsedFirst.floodSeconds && parsedFirst.floodSeconds <= 10) {
+            await sleepMs((parsedFirst.floodSeconds + 1) * 1000);
+            result = await sendRawMtprotoRequest<Api.auth.TypeSentCode>(
+              client,
+              new Api.auth.SendCode({
+                phoneNumber,
+                apiId: cfg.apiId,
+                apiHash: cfg.apiHash,
+                settings: new Api.CodeSettings({}),
+              })
+            );
+          } else {
+            throw firstErr;
+          }
+        }
+
+        if (!result || !('phoneCodeHash' in result) || typeof result.phoneCodeHash !== 'string') {
+          await destroyClientSafely(client);
+          throw new Error('Telegram returned an unexpected authentication challenge.');
+        }
+
+        const authFlowId = crypto.randomBytes(24).toString('hex');
+        pendingLogins.set(authFlowId, {
+          client,
+          phoneNumber,
+          phoneCodeHash: result.phoneCodeHash,
+          createdAt: Date.now(),
+        });
+
+        return {
+          authFlowId,
+          phoneNumber,
+          timeout: 'timeout' in result && typeof result.timeout === 'number' ? result.timeout : 120,
+        };
+      } catch (err: unknown) {
+        await destroyClientSafely(client);
+        const parsed = parseTelegramAuthError(err);
+        lastParsedError = parsed;
+
+        // Clean DC migration: immediately reconnect directly to the target DC
+        if (parsed.migrateDc && !visitedDcs.has(parsed.migrateDc)) {
+          visitedDcs.add(currentDc);
+          currentDc = parsed.migrateDc;
+          continue;
+        }
+
+        if (parsed.floodSeconds) {
+          throw new TelegramAuthError(
+            `Telegram is temporarily throttling phone login codes from this cloud server (FLOOD_WAIT_${parsed.floodSeconds}s). Use QR Code Login to sign in immediately without SMS limits.`,
+            {
+              code: 'FLOOD_WAIT',
+              floodSeconds: parsed.floodSeconds,
+              suggestQr: true,
+            }
+          );
+        }
+
+        // Non-retryable user/account/config errors surface immediately with clear message
+        if (!parsed.retryable) {
+          throw new TelegramAuthError(parsed.message, {
+            code: parsed.code,
+            suggestQr: parsed.code === 'PHONE_NUMBER_FLOOD' || parsed.code === 'SEND_CODE_UNAVAILABLE',
+          });
+        }
+
+        console.warn(`[TeleMount] Telegram SendCode transient failure (${transport}, DC ${currentDc}): ${parsed.code}`);
+        transientAttempts += 1;
+        if (transientAttempts < 2) {
+          await sleepMs(1200);
+        }
+      }
+    }
   }
 
-  const authFlowId = crypto.randomBytes(24).toString('hex');
-  pendingLogins.set(authFlowId, {
-    client,
-    phoneNumber,
-    phoneCodeHash: result.phoneCodeHash,
-    createdAt: Date.now(),
-  });
+  throw new TelegramAuthError(
+    lastParsedError?.message ||
+      'Unable to reach Telegram servers to send a verification code. Try QR Code Login or retry in a moment.',
+    { code: lastParsedError?.code || 'TELEGRAM_UNREACHABLE', suggestQr: true }
+  );
+}
+
+function encodeQrLoginUrl(token: Buffer): string {
+  return `tg://login?token=${token.toString('base64url')}`;
+}
+
+async function importQrTokenOnTargetDc(
+  cfg: { apiId: number; apiHash: string },
+  targetDcId: number,
+  token: Buffer,
+  preferredTransport: TelegramTransport
+): Promise<{ client: TelegramClient; transport: TelegramTransport; result: Api.auth.TypeLoginToken }> {
+  const transports: TelegramTransport[] =
+    preferredTransport === 'tcp443' ? ['tcp443', 'wss'] : ['wss', 'tcp443'];
+  let lastErr: unknown = null;
+
+  for (const transport of transports) {
+    let migratedClient: TelegramClient | null = null;
+    try {
+      migratedClient = createTelegramClient(cfg, { dcId: targetDcId, transport, forAuth: true });
+      await migratedClient.connect();
+      const result = await sendRawMtprotoRequest<Api.auth.TypeLoginToken>(
+        migratedClient,
+        new Api.auth.ImportLoginToken({ token })
+      );
+      return { client: migratedClient, transport, result };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('SESSION_PASSWORD_NEEDED') && migratedClient) {
+        // Keep migratedClient alive so user can complete 2FA password check on the migrated DC
+        throw Object.assign(new Error('SESSION_PASSWORD_NEEDED'), { migratedClient, transport });
+      }
+      await destroyClientSafely(migratedClient);
+      lastErr = err;
+      const parsed = parseTelegramAuthError(err);
+      if (!parsed.retryable) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr ?? new Error(`Unable to connect to Telegram DC ${targetDcId} to complete QR login.`);
+}
+
+async function advanceQrLoginState(qr: PendingQrLogin): Promise<void> {
+  if (qr.authorizedSession || qr.needsPassword || qr.error) return;
+  const cfg = getTelegramEnvConfig();
+  if (!cfg) {
+    qr.error = 'Telegram API credentials are not configured on the server.';
+    return;
+  }
+
+  qr.lastCheckedAt = Date.now();
+
+  try {
+    const res = await sendRawMtprotoRequest<Api.auth.TypeLoginToken>(
+      qr.client,
+      new Api.auth.ExportLoginToken({
+        apiId: cfg.apiId,
+        apiHash: cfg.apiHash,
+        exceptIds: [],
+      })
+    );
+
+    if (res instanceof Api.auth.LoginToken) {
+      qr.qrUrl = encodeQrLoginUrl(Buffer.from(res.token));
+      qr.expires = res.expires;
+      qr.updateReceived = false;
+      return;
+    }
+
+    if (res instanceof Api.auth.LoginTokenSuccess) {
+      qr.authorizedSession = await finalizeAuthorizedSession(qr.client, { transport: qr.transport });
+      return;
+    }
+
+    if (res instanceof Api.auth.LoginTokenMigrateTo) {
+      const oldClient = qr.client;
+      try {
+        const { client: migratedClient, transport, result: migrated } = await importQrTokenOnTargetDc(
+          cfg,
+          res.dcId,
+          Buffer.from(res.token),
+          qr.transport
+        );
+        qr.client = migratedClient;
+        qr.transport = transport;
+        qr.dcId = res.dcId;
+        await destroyClientSafely(oldClient);
+
+        if (migrated instanceof Api.auth.LoginTokenSuccess) {
+          qr.authorizedSession = await finalizeAuthorizedSession(migratedClient, { transport });
+          return;
+        }
+        qr.error = 'Unexpected response while migrating Telegram QR session.';
+      } catch (migErr: unknown) {
+        if (
+          typeof migErr === 'object' &&
+          migErr !== null &&
+          'migratedClient' in migErr &&
+          migErr instanceof Error &&
+          migErr.message.includes('SESSION_PASSWORD_NEEDED')
+        ) {
+          const payload = migErr as unknown as { migratedClient: TelegramClient; transport: TelegramTransport };
+          qr.client = payload.migratedClient;
+          qr.transport = payload.transport;
+          qr.dcId = res.dcId;
+          qr.needsPassword = true;
+          qr.updateReceived = false;
+          await destroyClientSafely(oldClient);
+          return;
+        }
+        throw migErr;
+      }
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('SESSION_PASSWORD_NEEDED')) {
+      qr.needsPassword = true;
+      qr.updateReceived = false;
+      return;
+    }
+    const parsed = parseTelegramAuthError(err);
+    console.warn(`[TeleMount] QR auth check failed (DC ${qr.dcId}, ${qr.transport}):`, parsed.code, msg);
+    qr.error = parsed.message;
+  }
+}
+
+export async function startQrLogin(): Promise<{
+  qrFlowId: string;
+  qrUrl: string;
+  expires: number;
+}> {
+  cleanupExpiredPendingLogins();
+  const cfg = getTelegramEnvConfig();
+  if (!cfg) {
+    throw new Error('TELEGRAM_NOT_CONFIGURED');
+  }
+
+  // Prefer TLS WebSocket (wss://*.web.telegram.org:443) first for Cloud Run reliability
+  const transports: TelegramTransport[] = ['wss', 'tcp443'];
+  let currentDc = 4;
+  let lastError: string | null = null;
+
+  for (const transport of transports) {
+    const visitedDcs = new Set<number>();
+    let attempts = 0;
+
+    while (attempts < 2) {
+      let client: TelegramClient | null = null;
+      try {
+        client = createTelegramClient(cfg, { dcId: currentDc, transport, forAuth: true });
+        await client.connect();
+
+        const res = await sendRawMtprotoRequest<Api.auth.TypeLoginToken>(
+          client,
+          new Api.auth.ExportLoginToken({
+            apiId: cfg.apiId,
+            apiHash: cfg.apiHash,
+            exceptIds: [],
+          })
+        );
+
+        if (!(res instanceof Api.auth.LoginToken)) {
+          await destroyClientSafely(client);
+          throw new Error('Telegram did not return a QR login token.');
+        }
+
+        const qrFlowId = crypto.randomBytes(24).toString('hex');
+        const qrRecord: PendingQrLogin = {
+          qrFlowId,
+          client,
+          transport,
+          dcId: currentDc,
+          qrUrl: encodeQrLoginUrl(Buffer.from(res.token)),
+          expires: res.expires,
+          createdAt: Date.now(),
+          lastCheckedAt: Date.now(),
+          updateReceived: false,
+          needsPassword: false,
+          inFlightCheck: null,
+          authorizedSession: null,
+          error: null,
+        };
+
+        client.addEventHandler((update: unknown) => {
+          if (update instanceof Api.UpdateLoginToken) {
+            qrRecord.updateReceived = true;
+            if (!qrRecord.inFlightCheck) {
+              qrRecord.inFlightCheck = advanceQrLoginState(qrRecord).finally(() => {
+                qrRecord.inFlightCheck = null;
+              });
+            }
+          }
+        });
+
+        pendingQrLogins.set(qrFlowId, qrRecord);
+        return {
+          qrFlowId,
+          qrUrl: qrRecord.qrUrl,
+          expires: qrRecord.expires,
+        };
+      } catch (err: unknown) {
+        await destroyClientSafely(client);
+        const parsed = parseTelegramAuthError(err);
+        lastError = parsed.message;
+        console.warn(
+          `[TeleMount] QR start failed (${transport}, DC ${currentDc}):`,
+          parsed.code,
+          err instanceof Error ? err.message : String(err)
+        );
+
+        if (parsed.migrateDc && !visitedDcs.has(parsed.migrateDc)) {
+          visitedDcs.add(currentDc);
+          currentDc = parsed.migrateDc;
+          continue;
+        }
+
+        if (!parsed.retryable) {
+          throw new TelegramAuthError(parsed.message, { code: parsed.code });
+        }
+
+        attempts += 1;
+        if (attempts < 2) {
+          await sleepMs(1000);
+        }
+      }
+    }
+  }
+
+  throw new Error(lastError || 'Unable to generate Telegram QR login code. Please try again.');
+}
+
+export async function pollQrLogin(qrFlowId: string): Promise<
+  | { status: 'pending'; qrUrl: string; expires: number }
+  | { status: 'needs_password' }
+  | {
+      status: 'authorized';
+      token: string;
+      account: TelegramAccountInfo;
+      items: DriveItem[];
+      lastSyncedAt: string;
+    }
+  | { status: 'expired'; error: string }
+> {
+  cleanupExpiredPendingLogins();
+  const qr = pendingQrLogins.get(qrFlowId);
+  if (!qr) {
+    return { status: 'expired', error: 'QR login session expired. Generate a new QR code.' };
+  }
+
+  if (qr.inFlightCheck) {
+    await qr.inFlightCheck;
+  }
+
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const periodicCheckDue = nowMs - qr.lastCheckedAt >= 6000;
+  if (
+    !qr.authorizedSession &&
+    !qr.needsPassword &&
+    !qr.error &&
+    (qr.updateReceived || nowSec >= qr.expires - 3 || periodicCheckDue)
+  ) {
+    qr.inFlightCheck = advanceQrLoginState(qr).finally(() => {
+      qr.inFlightCheck = null;
+    });
+    await qr.inFlightCheck;
+  }
+
+  if (qr.authorizedSession) {
+    const session = qr.authorizedSession;
+    pendingQrLogins.delete(qrFlowId);
+    return {
+      status: 'authorized',
+      token: session.token,
+      account: session.account,
+      items: session.index.items,
+      lastSyncedAt: session.lastSyncedAt,
+    };
+  }
+
+  if (qr.needsPassword) {
+    return { status: 'needs_password' };
+  }
+
+  if (qr.error) {
+    const errMsg = qr.error;
+    pendingQrLogins.delete(qrFlowId);
+    await destroyClientSafely(qr.client);
+    return { status: 'expired', error: errMsg };
+  }
 
   return {
-    authFlowId,
-    phoneNumber,
-    timeout: 'timeout' in result && typeof result.timeout === 'number' ? result.timeout : 120,
+    status: 'pending',
+    qrUrl: qr.qrUrl,
+    expires: qr.expires,
   };
+}
+
+export async function verifyQrPassword(
+  qrFlowId: string,
+  password: string
+): Promise<{
+  token: string;
+  account: TelegramAccountInfo;
+  items: DriveItem[];
+  lastSyncedAt: string;
+}> {
+  cleanupExpiredPendingLogins();
+  const cfg = getTelegramEnvConfig();
+  if (!cfg) {
+    throw new Error('TELEGRAM_NOT_CONFIGURED');
+  }
+  const qr = pendingQrLogins.get(qrFlowId);
+  if (!qr) {
+    throw new Error('QR login session expired. Please scan a new QR code.');
+  }
+  if (!password.trim()) {
+    throw new Error('Enter your Telegram two-step verification (2FA) password.');
+  }
+
+  try {
+    await qr.client.signInWithPassword(
+      { apiId: cfg.apiId, apiHash: cfg.apiHash },
+      {
+        password: async () => password,
+        onError: (err) => {
+          throw err;
+        },
+      }
+    );
+  } catch (err: unknown) {
+    const parsed = parseTelegramAuthError(err);
+    throw new Error(parsed.message);
+  }
+
+  pendingQrLogins.delete(qrFlowId);
+  const session = await finalizeAuthorizedSession(qr.client, { transport: qr.transport });
+  return {
+    token: session.token,
+    account: session.account,
+    items: session.index.items,
+    lastSyncedAt: session.lastSyncedAt,
+  };
+}
+
+export async function cancelQrLogin(qrFlowId: string): Promise<void> {
+  const qr = pendingQrLogins.get(qrFlowId);
+  if (!qr) return;
+  pendingQrLogins.delete(qrFlowId);
+  if (!qr.authorizedSession) {
+    await destroyClientSafely(qr.client);
+  }
 }
 
 export async function verifyPhoneLogin(
@@ -261,15 +1188,20 @@ export async function verifyPhoneLogin(
   const { client, phoneNumber, phoneCodeHash } = pending;
 
   if (password && password.length > 0) {
-    await client.signInWithPassword(
-      { apiId: cfg.apiId, apiHash: cfg.apiHash },
-      {
-        password: async () => password,
-        onError: (err) => {
-          throw err;
-        },
-      }
-    );
+    try {
+      await client.signInWithPassword(
+        { apiId: cfg.apiId, apiHash: cfg.apiHash },
+        {
+          password: async () => password,
+          onError: (err) => {
+            throw err;
+          },
+        }
+      );
+    } catch (err: unknown) {
+      const parsed = parseTelegramAuthError(err);
+      throw new Error(parsed.message);
+    }
   } else {
     if (!/^\d{4,8}$/.test(code)) {
       throw new Error('Enter the numeric verification code sent to your Telegram app.');
@@ -287,59 +1219,22 @@ export async function verifyPhoneLogin(
       if (msg.includes('SESSION_PASSWORD_NEEDED')) {
         return { requiresPassword: true };
       }
-      throw err;
+      const parsed = parseTelegramAuthError(err);
+      if (parsed.code === 'PHONE_CODE_EXPIRED') {
+        pendingLogins.delete(authFlowId);
+        await destroyClientSafely(client);
+      }
+      throw new Error(parsed.message);
     }
   }
 
   pendingLogins.delete(authFlowId);
-
-  const me = await client.getMe();
-  const { storageEntity, storageChannelId, storageTitle } = await resolveOrCreateStorageChannel(client);
-
-  const account: TelegramAccountInfo = {
-    id: String(me.id),
-    firstName: 'firstName' in me && me.firstName ? me.firstName : 'Telegram',
-    lastName: 'lastName' in me && me.lastName ? me.lastName : '',
-    username: 'username' in me && me.username ? me.username : '',
-    phone: 'phone' in me && me.phone ? `+${me.phone}` : phoneNumber,
-    storageTitle,
-  };
-
-  const token = crypto.randomBytes(32).toString('hex');
-  const webdavUser = `tg_${crypto.randomBytes(6).toString('hex')}`;
-  const webdavPass = crypto.randomBytes(16).toString('hex');
-
-  const chatEntities = new Map<string, Api.TypeEntityLike>();
-  chatEntities.set('me', 'me');
-  if (storageChannelId) {
-    chatEntities.set(storageChannelId, storageEntity);
-  }
-
-  const session: ActiveSession = {
-    token,
-    client,
-    account,
-    storageEntity,
-    storageChannelId,
-    chatEntities,
-    indexMessageId: null,
-    index: {
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      items: [],
-    },
-    webdavUser,
-    webdavPass,
-    lastSyncedAt: new Date().toISOString(),
-  };
-
-  await loadAndReconcileIndex(session);
-  activeSessions.set(token, session);
+  const session = await finalizeAuthorizedSession(client, { fallbackPhone: phoneNumber });
 
   return {
     requiresPassword: false,
-    token,
-    account,
+    token: session.token,
+    account: session.account,
     items: session.index.items,
     lastSyncedAt: session.lastSyncedAt,
   };
@@ -348,6 +1243,51 @@ export async function verifyPhoneLogin(
 export function getSessionByToken(token: string | undefined): ActiveSession | null {
   if (!token) return null;
   return activeSessions.get(token) ?? null;
+}
+
+export async function restoreSessionByToken(token: string | undefined): Promise<ActiveSession | null> {
+  if (!token) return null;
+  const existing = activeSessions.get(token);
+  if (existing) return existing;
+
+  const inflight = sessionRestorePromises.get(token);
+  if (inflight) return inflight;
+
+  const restorePromise = (async () => {
+    const cfg = getTelegramEnvConfig();
+    if (!cfg) return null;
+    const saved = readPersistedSessions()[token];
+    if (!saved || !saved.sessionString) return null;
+
+    let client: TelegramClient | null = null;
+    try {
+      client = createTelegramClient(cfg, {
+        transport: saved.transport || 'wss',
+        sessionString: saved.sessionString,
+      });
+      await client.connect();
+      const authorized = await client.isUserAuthorized();
+      if (!authorized) {
+        await destroyClientSafely(client);
+        removePersistedSessionRecord(token);
+        return null;
+      }
+      return await finalizeAuthorizedSession(client, {
+        transport: saved.transport || 'wss',
+        existingToken: saved.token,
+        existingWebdavUser: saved.webdavUser,
+        existingWebdavPass: saved.webdavPass,
+      });
+    } catch {
+      await destroyClientSafely(client);
+      return null;
+    } finally {
+      sessionRestorePromises.delete(token);
+    }
+  })();
+
+  sessionRestorePromises.set(token, restorePromise);
+  return restorePromise;
 }
 
 export function getSessionByWebDavCredentials(username: string, password: string): ActiveSession | null {
@@ -389,9 +1329,10 @@ export function getWebDavMountInfo(session: ActiveSession, baseUrl: string): Web
 
 export async function logoutSession(token: string): Promise<void> {
   const session = activeSessions.get(token);
-  if (!session) return;
   activeSessions.delete(token);
-  await session.client.disconnect().catch(() => undefined);
+  removePersistedSessionRecord(token);
+  if (!session) return;
+  await destroyClientSafely(session.client);
 }
 
 async function resolveOrCreateStorageChannel(

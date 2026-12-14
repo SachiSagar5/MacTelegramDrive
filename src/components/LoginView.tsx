@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   AlertCircle,
   ArrowLeft,
@@ -8,11 +9,21 @@ import {
   KeyRound,
   Moon,
   Phone,
+  QrCode,
+  RefreshCw,
   ShieldCheck,
   Sun,
 } from 'lucide-react';
 import type { AuthConfigResponse, DriveItem, TelegramAccountInfo, WebDavMountInfo } from '../types/drive';
-import { sendTelegramCode, verifyTelegramCode } from '../services/driveApi';
+import {
+  DriveApiError,
+  cancelTelegramQrLogin,
+  pollTelegramQrLogin,
+  sendTelegramCode,
+  startTelegramQrLogin,
+  verifyTelegramCode,
+  verifyTelegramQrPassword,
+} from '../services/driveApi';
 import { isLocalFolderMountSupported } from '../services/localMacMount';
 import { TeleMountMark } from './FileIcons';
 
@@ -29,6 +40,7 @@ interface LoginViewProps {
   onOpenLocalMacFolder: () => Promise<void>;
 }
 
+type AuthMode = 'phone' | 'qr';
 type AuthStep = 'phone' | 'code' | 'password';
 
 export function LoginView({
@@ -38,6 +50,7 @@ export function LoginView({
   onAuthenticated,
   onOpenLocalMacFolder,
 }: LoginViewProps) {
+  const [authMode, setAuthMode] = useState<AuthMode>('phone');
   const [step, setStep] = useState<AuthStep>('phone');
   const [phone, setPhone] = useState('');
   const [authFlowId, setAuthFlowId] = useState('');
@@ -47,13 +60,130 @@ export function LoginView({
   const [loading, setLoading] = useState(false);
   const [localLoading, setLocalLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [suggestQr, setSuggestQr] = useState(false);
+
+  // QR Code login state
+  const [qrFlowId, setQrFlowId] = useState('');
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrNeedsPassword, setQrNeedsPassword] = useState(false);
+  const [qrPassword, setQrPassword] = useState('');
+  const activeQrFlowRef = useRef('');
 
   const telegramConfigured = authConfig?.telegramConfigured ?? true;
   const localMountSupported = isLocalFolderMountSupported();
 
+  const renderQrImage = useCallback(async (qrUrl: string) => {
+    const dataUrl = await QRCode.toDataURL(qrUrl, {
+      width: 220,
+      margin: 2,
+      color: { dark: '#111827', light: '#FFFFFF' },
+      errorCorrectionLevel: 'M',
+    });
+    setQrDataUrl(dataUrl);
+  }, []);
+
+  const beginQrFlow = useCallback(async () => {
+    setError(null);
+    setSuggestQr(false);
+    setQrNeedsPassword(false);
+    setQrPassword('');
+    setQrLoading(true);
+    if (activeQrFlowRef.current) {
+      const prev = activeQrFlowRef.current;
+      activeQrFlowRef.current = '';
+      cancelTelegramQrLogin(prev).catch(() => undefined);
+    }
+    try {
+      const res = await startTelegramQrLogin();
+      activeQrFlowRef.current = res.qrFlowId;
+      setQrFlowId(res.qrFlowId);
+      await renderQrImage(res.qrUrl);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to generate Telegram QR login code.');
+    } finally {
+      setQrLoading(false);
+    }
+  }, [renderQrImage]);
+
+  useEffect(() => {
+    if (authMode === 'qr' && telegramConfigured) {
+      beginQrFlow();
+    } else if (authMode !== 'qr' && activeQrFlowRef.current) {
+      const prev = activeQrFlowRef.current;
+      activeQrFlowRef.current = '';
+      setQrFlowId('');
+      setQrDataUrl('');
+      setQrNeedsPassword(false);
+      cancelTelegramQrLogin(prev).catch(() => undefined);
+    }
+  }, [authMode, telegramConfigured, beginQrFlow]);
+
+  useEffect(() => {
+    return () => {
+      if (activeQrFlowRef.current) {
+        cancelTelegramQrLogin(activeQrFlowRef.current).catch(() => undefined);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authMode !== 'qr' || !qrFlowId || qrNeedsPassword) return;
+    let cancelled = false;
+    let lastUrl = '';
+
+    const interval = window.setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const status = await pollTelegramQrLogin(qrFlowId);
+        if (cancelled) return;
+
+        if (status.status === 'authorized') {
+          activeQrFlowRef.current = '';
+          window.clearInterval(interval);
+          onAuthenticated({
+            account: status.account,
+            items: status.items,
+            lastSyncedAt: status.lastSyncedAt,
+            mountInfo: status.mountInfo,
+          });
+          return;
+        }
+
+        if (status.status === 'needs_password') {
+          window.clearInterval(interval);
+          setQrNeedsPassword(true);
+          setError(null);
+          return;
+        }
+
+        if (status.status === 'expired') {
+          window.clearInterval(interval);
+          activeQrFlowRef.current = '';
+          setQrFlowId('');
+          setError(status.error || 'QR code expired. Click Refresh QR Code to try again.');
+          return;
+        }
+
+        if (status.status === 'pending' && status.qrUrl && status.qrUrl !== lastUrl) {
+          lastUrl = status.qrUrl;
+          await renderQrImage(status.qrUrl);
+        }
+      } catch {
+        // Ignore transient poll errors; next tick retries automatically
+      }
+    }, 2000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [authMode, qrFlowId, qrNeedsPassword, onAuthenticated, renderQrImage]);
+
   async function handleSendCode(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setSuggestQr(false);
     setLoading(true);
     try {
       const res = await sendTelegramCode(phone);
@@ -62,6 +192,9 @@ export function LoginView({
       setStep('code');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to send Telegram login code.');
+      if (err instanceof DriveApiError && err.suggestQr) {
+        setSuggestQr(true);
+      }
     } finally {
       setLoading(false);
     }
@@ -85,6 +218,26 @@ export function LoginView({
       });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Verification failed. Please check the code and try again.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleVerifyQrPassword(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await verifyTelegramQrPassword(qrFlowId, qrPassword);
+      activeQrFlowRef.current = '';
+      onAuthenticated({
+        account: res.account,
+        items: res.items,
+        lastSyncedAt: res.lastSyncedAt,
+        mountInfo: res.mountInfo,
+      });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Two-step verification failed.');
     } finally {
       setLoading(false);
     }
@@ -143,7 +296,7 @@ export function LoginView({
                 Access your Telegram cloud like a mounted Mac drive.
               </h1>
               <p className="text-[15px] leading-relaxed text-[#4B5563] dark:text-[#9CA3AF] max-w-lg">
-                Sign in with your Telegram phone number to browse nested folders, edit documents inline, upload files from your Mac, and mount directly into macOS Finder via WebDAV.
+                Sign in with your Telegram phone number or scan a QR code from the Telegram app to browse Saved Messages and private channels, edit documents inline, and mount directly on your Mac.
               </p>
             </div>
 
@@ -157,7 +310,7 @@ export function LoginView({
                     Native macOS Finder Volume
                   </h2>
                   <p className="text-xs leading-relaxed text-[#6B7280] dark:text-[#9CA3AF] mt-0.5">
-                    Mount your drive at <span className="font-mono">~/TeleMount</span> using Finder Connect to Server (Cmd+K) or link a local Mac directory for two-way sync.
+                    Mount your drive at <span className="font-mono">~/TeleMount</span> via WebDAV or link a live local Mac folder with automatic two-way sync.
                   </p>
                 </div>
               </div>
@@ -168,10 +321,10 @@ export function LoginView({
                 </div>
                 <div>
                   <h2 className="text-sm font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                    Private Channel Storage Index
+                    Private Channels &amp; Saved Messages
                   </h2>
                   <p className="text-xs leading-relaxed text-[#6B7280] dark:text-[#9CA3AF] mt-0.5">
-                    Files and folder hierarchy are stored directly inside your own private Telegram channel and stay synced across every Mac and phone.
+                    Your existing Saved Messages, private channels, and dedicated TeleMount Drive folders stay organized and resumable across large transfers.
                   </p>
                 </div>
               </div>
@@ -181,17 +334,75 @@ export function LoginView({
           {/* Right sign-in panel */}
           <div className="lg:col-span-6 flex items-center">
             <div className="w-full bg-white dark:bg-[#1C1D21] border border-[#E5E7EB] dark:border-[#2A2C32] rounded-xl p-8 space-y-6">
-              <div>
-                <h2 className="text-lg font-semibold text-[#111827] dark:text-[#F9FAFB]">
-                  {step === 'phone' && 'Sign in with Telegram'}
-                  {step === 'code' && 'Enter verification code'}
-                  {step === 'password' && 'Two-step verification'}
-                </h2>
-                <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF] mt-1">
-                  {step === 'phone' && 'Use the phone number registered to your Telegram account.'}
-                  {step === 'code' && `We sent a login code to your Telegram app for ${normalizedPhone}.`}
-                  {step === 'password' && 'Your Telegram account has a cloud password enabled.'}
-                </p>
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-semibold text-[#111827] dark:text-[#F9FAFB]">
+                    {authMode === 'qr'
+                      ? qrNeedsPassword
+                        ? 'Two-step verification'
+                        : 'Scan QR with Telegram'
+                      : step === 'phone'
+                        ? 'Sign in with Telegram'
+                        : step === 'code'
+                          ? 'Enter verification code'
+                          : 'Two-step verification'}
+                  </h2>
+                  <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF] mt-1">
+                    {authMode === 'qr'
+                      ? qrNeedsPassword
+                        ? 'Your Telegram account has a cloud password enabled.'
+                        : 'Link instantly from your phone with zero SMS limits.'
+                      : step === 'phone'
+                        ? 'Use the phone number registered to your Telegram account.'
+                        : step === 'code'
+                          ? `We sent a login code to your Telegram app for ${normalizedPhone}.`
+                          : 'Your Telegram account has a cloud password enabled.'}
+                  </p>
+                </div>
+              </div>
+
+              {/* Segmented Phone / QR switcher */}
+              <div
+                className="grid grid-cols-2 p-1 rounded-lg bg-[#F3F4F6] dark:bg-[#141518] border border-[#E5E7EB] dark:border-[#2A2C32]"
+                role="tablist"
+                aria-label="Telegram sign-in method"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={authMode === 'phone'}
+                  onClick={() => {
+                    setAuthMode('phone');
+                    setError(null);
+                    setSuggestQr(false);
+                  }}
+                  className={`inline-flex items-center justify-center gap-2 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    authMode === 'phone'
+                      ? 'bg-white dark:bg-[#23252B] text-[#111827] dark:text-[#F9FAFB] shadow-xs'
+                      : 'text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6]'
+                  }`}
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                  <span>Phone Number</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={authMode === 'qr'}
+                  onClick={() => {
+                    setAuthMode('qr');
+                    setError(null);
+                    setSuggestQr(false);
+                  }}
+                  className={`inline-flex items-center justify-center gap-2 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    authMode === 'qr'
+                      ? 'bg-white dark:bg-[#23252B] text-[#111827] dark:text-[#F9FAFB] shadow-xs'
+                      : 'text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6]'
+                  }`}
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>QR Code</span>
+                </button>
               </div>
 
               {!telegramConfigured && (
@@ -211,14 +422,127 @@ export function LoginView({
               {error && (
                 <div
                   role="alert"
-                  className="rounded-lg border border-[#DC2626]/30 bg-[#FEF2F2] dark:bg-[#2A1718] px-3.5 py-2.5 text-xs text-[#B91C1C] dark:text-[#FCA5A5] flex items-start gap-2"
+                  className="rounded-lg border border-[#DC2626]/30 bg-[#FEF2F2] dark:bg-[#2A1718] px-3.5 py-3 text-xs text-[#B91C1C] dark:text-[#FCA5A5] space-y-2.5"
                 >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{error}</span>
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span className="leading-relaxed">{error}</span>
+                  </div>
+                  {suggestQr && authMode === 'phone' && (
+                    <button
+                      type="button"
+                      onClick={() => setAuthMode('qr')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] rounded-md transition-colors whitespace-nowrap"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span>Sign in with QR Code instead</span>
+                    </button>
+                  )}
                 </div>
               )}
 
-              {step === 'phone' && (
+              {authMode === 'qr' ? (
+                qrNeedsPassword ? (
+                  <form onSubmit={handleVerifyQrPassword} className="space-y-4">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="tg-qr-password"
+                        className="block text-xs font-medium text-[#374151] dark:text-[#D1D5DB]"
+                      >
+                        Telegram Cloud Password
+                      </label>
+                      <div className="relative">
+                        <KeyRound className="w-4 h-4 text-[#9CA3AF] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          id="tg-qr-password"
+                          type="password"
+                          required
+                          autoFocus
+                          placeholder="Enter your 2FA password"
+                          value={qrPassword}
+                          onChange={(e) => setQrPassword(e.target.value)}
+                          className="w-full pl-10 pr-3.5 py-2.5 text-sm rounded-lg border border-[#D1D5DB] dark:border-[#343740] bg-[#F9FAFB] dark:bg-[#141518] text-[#111827] dark:text-[#F9FAFB] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 focus:border-[#007AFF]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => beginQrFlow()}
+                        className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-sm font-medium rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F9FAFB] dark:hover:bg-[#23252B] transition-colors whitespace-nowrap"
+                      >
+                        <ArrowLeft className="w-4 h-4" />
+                        <span>New QR</span>
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={loading || !qrPassword.trim()}
+                        className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <span>{loading ? 'Verifying...' : 'Mount Telegram Drive'}</span>
+                        <ArrowRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex flex-col sm:flex-row items-center gap-5 p-4 rounded-xl border border-[#E5E7EB] dark:border-[#2A2C32] bg-[#F9FAFB] dark:bg-[#141518]">
+                      <div className="w-[176px] h-[176px] rounded-lg bg-white border border-[#E5E7EB] flex items-center justify-center shrink-0 overflow-hidden">
+                        {qrLoading ? (
+                          <div className="flex flex-col items-center gap-2 text-xs text-[#6B7280]">
+                            <RefreshCw className="w-5 h-5 animate-spin text-[#007AFF]" />
+                            <span>Generating QR...</span>
+                          </div>
+                        ) : qrDataUrl ? (
+                          <img
+                            src={qrDataUrl}
+                            alt="Telegram login QR code"
+                            className="w-[168px] h-[168px] object-contain"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => beginQrFlow()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#007AFF] hover:underline"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Load QR Code</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <ol className="text-xs text-[#4B5563] dark:text-[#9CA3AF] space-y-2.5 list-decimal list-inside leading-relaxed">
+                        <li>
+                          Open <span className="font-medium text-[#111827] dark:text-[#F3F4F6]">Telegram</span> on your phone
+                        </li>
+                        <li>
+                          Go to{' '}
+                          <span className="font-medium text-[#111827] dark:text-[#F3F4F6]">
+                            Settings → Devices → Link Desktop Device
+                          </span>
+                        </li>
+                        <li>Point your phone camera at this QR code to mount your drive</li>
+                      </ol>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+                        {qrFlowId ? 'Waiting for scan… refreshes automatically' : 'QR code not active'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => beginQrFlow()}
+                        disabled={qrLoading}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F9FAFB] dark:hover:bg-[#23252B] disabled:opacity-50 transition-colors whitespace-nowrap"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${qrLoading ? 'animate-spin' : ''}`} />
+                        <span>Refresh QR</span>
+                      </button>
+                    </div>
+                  </div>
+                )
+              ) : step === 'phone' ? (
                 <form onSubmit={handleSendCode} className="space-y-4">
                   <div className="space-y-1.5">
                     <label
@@ -254,9 +578,7 @@ export function LoginView({
                     <ArrowRight className="w-4 h-4" />
                   </button>
                 </form>
-              )}
-
-              {(step === 'code' || step === 'password') && (
+              ) : (
                 <form onSubmit={handleVerifyCode} className="space-y-4">
                   {step === 'code' ? (
                     <div className="space-y-1.5">

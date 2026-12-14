@@ -7,11 +7,26 @@ import type {
   WebDavMountInfo,
 } from '../types/drive';
 
+export class DriveApiError extends Error {
+  code?: string;
+  suggestQr?: boolean;
+
+  constructor(message: string, opts: { code?: string; suggestQr?: boolean } = {}) {
+    super(message);
+    this.name = 'DriveApiError';
+    this.code = opts.code;
+    this.suggestQr = opts.suggestQr;
+  }
+}
+
 async function parseJsonResponse<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const message = typeof data?.error === 'string' ? data.error : `Request failed (${res.status})`;
-    throw new Error(message);
+    throw new DriveApiError(message, {
+      code: typeof data?.code === 'string' ? data.code : undefined,
+      suggestQr: Boolean(data?.suggestQr),
+    });
   }
   return data as T;
 }
@@ -80,6 +95,66 @@ export async function verifyTelegramCode(
     body: JSON.stringify({ authFlowId, code, password }),
   });
   return parseJsonResponse(res);
+}
+
+export async function startTelegramQrLogin(): Promise<{
+  qrFlowId: string;
+  qrUrl: string;
+  expires: number;
+}> {
+  const res = await fetch('/api/auth/qr/start', {
+    method: 'POST',
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({}),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function pollTelegramQrLogin(qrFlowId: string): Promise<
+  | { status: 'pending'; qrUrl: string; expires: number }
+  | { status: 'needs_password' }
+  | {
+      status: 'authorized';
+      account: TelegramAccountInfo;
+      items: DriveItem[];
+      lastSyncedAt: string;
+      mountInfo: WebDavMountInfo | null;
+    }
+  | { status: 'expired'; error: string }
+> {
+  const res = await fetch(`/api/auth/qr/status/${encodeURIComponent(qrFlowId)}`, {
+    credentials: 'include',
+    headers: apiHeaders(),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function verifyTelegramQrPassword(
+  qrFlowId: string,
+  password: string
+): Promise<{
+  account: TelegramAccountInfo;
+  items: DriveItem[];
+  lastSyncedAt: string;
+  mountInfo: WebDavMountInfo | null;
+}> {
+  const res = await fetch('/api/auth/qr/password', {
+    method: 'POST',
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ qrFlowId, password }),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function cancelTelegramQrLogin(qrFlowId: string): Promise<void> {
+  await fetch('/api/auth/qr/cancel', {
+    method: 'POST',
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ qrFlowId }),
+  }).catch(() => undefined);
 }
 
 export async function logoutTelegram(): Promise<void> {

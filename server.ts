@@ -7,6 +7,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   type ActiveSession,
+  TelegramAuthError,
+  cancelQrLogin,
   cancelResumableUpload,
   createFolder,
   downloadFileFromDrive,
@@ -20,13 +22,17 @@ import {
   loadAndReconcileIndex,
   logoutSession,
   permanentlyDeleteItem,
+  pollQrLogin,
+  restoreSessionByToken,
   sanitizeItemName,
   startPhoneLogin,
+  startQrLogin,
   startResumableUploadFinalize,
   updateItemMetadata,
   uploadFilePathToDrive,
   uploadFileToDrive,
   verifyPhoneLogin,
+  verifyQrPassword,
   writeResumableUploadChunk,
 } from './server/telegramDrive.ts';
 import { createWebDavRouter } from './server/webdav.ts';
@@ -90,17 +96,17 @@ function clearSessionCookie(req: Request, res: Response): void {
   res.setHeader('Set-Cookie', cookieHeader);
 }
 
-function extractSessionFromRequest(req: Request): { session: ActiveSession | null; viaCookie: boolean } {
+async function extractSessionFromRequest(req: Request): Promise<{ session: ActiveSession | null; viaCookie: boolean }> {
   const auth = req.headers.authorization;
   if (auth && auth.startsWith('Bearer ')) {
     const bearerToken = auth.slice(7).trim();
-    const session = getSessionByToken(bearerToken);
+    const session = getSessionByToken(bearerToken) ?? (await restoreSessionByToken(bearerToken));
     if (session) return { session, viaCookie: false };
   }
   const cookies = parseCookies(req);
   const cookieToken = cookies[SESSION_COOKIE_NAME];
   if (cookieToken) {
-    const session = getSessionByToken(cookieToken);
+    const session = getSessionByToken(cookieToken) ?? (await restoreSessionByToken(cookieToken));
     if (session) return { session, viaCookie: true };
   }
   return { session: null, viaCookie: false };
@@ -121,10 +127,10 @@ function verifyCsrfForCookieMutation(req: Request): boolean {
   return false;
 }
 
-function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const { session, viaCookie } = extractSessionFromRequest(req);
+async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const { session, viaCookie } = await extractSessionFromRequest(req);
   if (!session) {
-    res.status(401).json({ error: 'Not authenticated. Please sign in with your Telegram phone number.' });
+    res.status(401).json({ error: 'Not authenticated. Please sign in with Telegram.' });
     return;
   }
   if (viaCookie && !verifyCsrfForCookieMutation(req)) {
@@ -173,9 +179,9 @@ async function startServer() {
     });
   });
 
-  // Restore active session across browser page refreshes via HttpOnly cookie
-  app.get('/api/auth/session', (req: Request, res: Response) => {
-    const { session } = extractSessionFromRequest(req);
+  // Restore active session across browser page refreshes and server restarts via HttpOnly cookie
+  app.get('/api/auth/session', async (req: Request, res: Response) => {
+    const { session } = await extractSessionFromRequest(req);
     if (!session) {
       res.json({ authenticated: false });
       return;
@@ -201,6 +207,15 @@ async function startServer() {
         res.status(503).json({
           error:
             'Telegram API credentials are not configured on the server. Add TELEGRAM_API_ID and TELEGRAM_API_HASH in Settings → Secrets.',
+        });
+        return;
+      }
+      if (err instanceof TelegramAuthError) {
+        res.status(err.code === 'FLOOD_WAIT' ? 429 : 400).json({
+          error: err.message,
+          code: err.code,
+          floodSeconds: err.floodSeconds,
+          suggestQr: Boolean(err.suggestQr),
         });
         return;
       }
@@ -242,6 +257,80 @@ async function startServer() {
       const msg = err instanceof Error ? err.message : 'Verification failed.';
       res.status(400).json({ error: msg });
     }
+  });
+
+  // Alternative sign-in: Telegram QR Code (immune to cloud IP SMS/phone-code FLOOD_WAIT limits)
+  app.post('/api/auth/qr/start', async (_req: Request, res: Response) => {
+    try {
+      const result = await startQrLogin();
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to start Telegram QR login.';
+      if (msg === 'TELEGRAM_NOT_CONFIGURED') {
+        res.status(503).json({
+          error:
+            'Telegram API credentials are not configured on the server. Add TELEGRAM_API_ID and TELEGRAM_API_HASH in Settings → Secrets.',
+        });
+        return;
+      }
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.get('/api/auth/qr/status/:qrFlowId', async (req: Request, res: Response) => {
+    try {
+      const qrFlowId = String(req.params.qrFlowId || '');
+      const result = await pollQrLogin(qrFlowId);
+      if (result.status === 'authorized') {
+        const session = getSessionByToken(result.token);
+        const mountInfo = session ? getWebDavMountInfo(session, getBaseUrl(req)) : null;
+        setSessionCookie(req, res, result.token);
+        res.json({
+          status: 'authorized',
+          account: result.account,
+          items: result.items,
+          lastSyncedAt: result.lastSyncedAt,
+          mountInfo,
+        });
+        return;
+      }
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to check QR login status.';
+      res.status(400).json({ status: 'expired', error: msg });
+    }
+  });
+
+  app.post('/api/auth/qr/password', async (req: Request, res: Response) => {
+    try {
+      const qrFlowId = typeof req.body?.qrFlowId === 'string' ? req.body.qrFlowId : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      if (!qrFlowId) {
+        res.status(400).json({ error: 'Missing QR login session identifier.' });
+        return;
+      }
+      const result = await verifyQrPassword(qrFlowId, password);
+      const session = getSessionByToken(result.token);
+      const mountInfo = session ? getWebDavMountInfo(session, getBaseUrl(req)) : null;
+      setSessionCookie(req, res, result.token);
+      res.json({
+        account: result.account,
+        items: result.items,
+        lastSyncedAt: result.lastSyncedAt,
+        mountInfo,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Two-step verification failed.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/auth/qr/cancel', async (req: Request, res: Response) => {
+    const qrFlowId = typeof req.body?.qrFlowId === 'string' ? req.body.qrFlowId : '';
+    if (qrFlowId) {
+      await cancelQrLogin(qrFlowId).catch(() => undefined);
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/auth/logout', requireAuth, async (req: Request, res: Response) => {
