@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Check,
   Copy,
+  Disc,
   Download,
   FolderSync,
   HardDrive,
@@ -16,10 +17,17 @@ import { isLocalFolderMountSupported } from '../services/localMacMount';
 
 interface MacMountModalProps {
   mountInfo: WebDavMountInfo | null;
+  desktopMode?: boolean;
+  desktopMountPoint?: string;
+  desktopMounted?: boolean;
   localFolderName: string | null;
   autoSyncEnabled: boolean;
   syncingLocal: boolean;
   onToggleAutoSync: () => void;
+  onDesktopMountFinder?: () => Promise<void>;
+  onDesktopUnmountFinder?: () => Promise<void>;
+  onDownloadMacDmgBuilder: () => Promise<void>;
+  onDownloadMacAppZip: () => Promise<void>;
   onDownloadLocalMacDrive: () => Promise<void>;
   onDownloadMountScript: () => Promise<void>;
   onLinkLocalFolder: () => Promise<void>;
@@ -27,26 +35,31 @@ interface MacMountModalProps {
   onClose: () => void;
 }
 
-const NATIVE_LAUNCH_CMD =
-  'chmod +x ~/Downloads/TeleMount-Mac-Drive.command && ~/Downloads/TeleMount-Mac-Drive.command';
+const DMG_LAUNCH_CMD =
+  'chmod +x ~/Downloads/Build-TeleMount-DMG.command && ~/Downloads/Build-TeleMount-DMG.command';
 
 export function MacMountModal({
   mountInfo,
+  desktopMode = false,
+  desktopMountPoint = '~/TeleMount',
+  desktopMounted = false,
   localFolderName,
   autoSyncEnabled,
   syncingLocal,
   onToggleAutoSync,
+  onDesktopMountFinder,
+  onDesktopUnmountFinder,
+  onDownloadMacDmgBuilder,
+  onDownloadMacAppZip,
   onDownloadLocalMacDrive,
   onDownloadMountScript,
   onLinkLocalFolder,
   onSyncLocalFolder,
   onClose,
 }: MacMountModalProps) {
-  // Default to Native Mac Drive (.command) — runs locally on macOS (Tele2Drive model) with zero proxy or kext errors
   const [activeTab, setActiveTab] = useState<'native' | 'local' | 'finder'>('native');
   const [copiedField, setCopiedField] = useState<string | null>(null);
-  const [scriptBusy, setScriptBusy] = useState(false);
-  const [nativeBusy, setNativeBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const localSupported = isLocalFolderMountSupported();
 
@@ -57,21 +70,12 @@ export function MacMountModal({
     });
   }
 
-  async function handleDownloadNativeDrive() {
-    setNativeBusy(true);
+  async function runDownload(key: string, fn: () => Promise<void>) {
+    setBusyAction(key);
     try {
-      await onDownloadLocalMacDrive();
+      await fn();
     } finally {
-      setNativeBusy(false);
-    }
-  }
-
-  async function handleDownloadScript() {
-    setScriptBusy(true);
-    try {
-      await onDownloadMountScript();
-    } finally {
-      setScriptBusy(false);
+      setBusyAction(null);
     }
   }
 
@@ -107,7 +111,7 @@ export function MacMountModal({
                   : 'text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6]'
               }`}
             >
-              Native Mac Drive (Recommended)
+              {desktopMode ? 'macOS Finder Drive' : 'macOS App & .dmg (Recommended)'}
             </button>
             <button
               type="button"
@@ -136,34 +140,87 @@ export function MacMountModal({
 
         <div className="p-6 space-y-5">
           {activeTab === 'native' ? (
+            desktopMode ? (
+              <div className="space-y-4">
+                <p className="text-sm text-[#4B5563] dark:text-[#9CA3AF] leading-relaxed">
+                  You are running the native <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">TeleMount macOS Desktop App</span>. Your Telegram Drive mounts automatically in Finder at{' '}
+                  <span className="font-mono text-[#111827] dark:text-[#F3F4F6]">{desktopMountPoint}</span> as soon as you sign in.
+                </p>
+
+                <div className="rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] bg-[#FAFAFB] dark:bg-[#141518] p-4 flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <HardDrive className="w-5 h-5 text-[#007AFF] shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-[#111827] dark:text-[#F9FAFB] truncate">
+                        {desktopMounted ? `Mounted at ${desktopMountPoint}` : `Ready to mount at ${desktopMountPoint}`}
+                      </p>
+                      <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+                        {desktopMounted
+                          ? 'Drag, edit, or organize files directly in macOS Finder.'
+                          : 'Click Mount & Open Finder to attach your Telegram Drive now.'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {onDesktopMountFinder && (
+                      <button
+                        type="button"
+                        onClick={() => runDownload('desktop-mount', onDesktopMountFinder)}
+                        disabled={busyAction !== null}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] disabled:opacity-50 rounded-md whitespace-nowrap"
+                      >
+                        <HardDrive className="w-3.5 h-3.5" />
+                        <span>
+                          {busyAction === 'desktop-mount'
+                            ? 'Mounting...'
+                            : desktopMounted
+                              ? 'Open in Finder'
+                              : 'Mount & Open Finder'}
+                        </span>
+                      </button>
+                    )}
+                    {desktopMounted && onDesktopUnmountFinder && (
+                      <button
+                        type="button"
+                        onClick={() => runDownload('desktop-unmount', onDesktopUnmountFinder)}
+                        disabled={busyAction !== null}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F3F4F6] dark:hover:bg-[#23252B] whitespace-nowrap"
+                      >
+                        <span>Unmount</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
             <div className="space-y-4">
               <p className="text-sm text-[#4B5563] dark:text-[#9CA3AF] leading-relaxed">
-                Runs directly on your Mac (just like Tele2Drive) using macOS’s built-in Finder drive engine — no macFUSE, no kernel extensions, and no preview proxy errors. Connects straight to your Telegram account and mounts{' '}
-                <span className="font-mono text-[#111827] dark:text-[#F3F4F6]">~/TeleMount</span> as a native Finder volume.
+                Install <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">TeleMount.app</span> on your Mac to open this exact same desktop UI (including QR &amp; Phone Login) in a standalone Mac window and automatically mount{' '}
+                <span className="font-mono text-[#111827] dark:text-[#F3F4F6]">~/TeleMount</span> in Finder.
               </p>
 
+              {/* Primary Card: Build & Mount Genuine Apple .dmg */}
               <div className="rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] bg-[#FAFAFB] dark:bg-[#141518] p-4 space-y-4">
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex items-start gap-3 min-w-0">
-                    <Laptop className="w-5 h-5 text-[#007AFF] shrink-0 mt-0.5" />
+                    <Disc className="w-5 h-5 text-[#007AFF] shrink-0 mt-0.5" />
                     <div className="min-w-0 space-y-1">
                       <p className="text-sm font-medium text-[#111827] dark:text-[#F9FAFB]">
-                        TeleMount-Mac-Drive.command
+                        TeleMount-macOS.dmg (Full Desktop UI + Auto-Mount)
                       </p>
                       <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">
-                        Supports files over 2 GB with automatic multi-part Telegram splitting, Saved Messages &amp; Private Channels folders, Finder Error -36 protection, and QR or phone login saved locally in{' '}
-                        <span className="font-mono">~/.telemount-mac</span>.
+                        Uses Apple’s native <span className="font-mono">hdiutil</span> on your Mac to create a genuine <span className="font-mono">~/Desktop/TeleMount-macOS.dmg</span> containing the ad-hoc signed <span className="font-mono">TeleMount.app</span> + Applications shortcut, mounts the DMG, and launches the full TeleMount desktop window immediately.
                       </p>
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={handleDownloadNativeDrive}
-                    disabled={nativeBusy}
+                    onClick={() => runDownload('dmg', onDownloadMacDmgBuilder)}
+                    disabled={busyAction !== null}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>{nativeBusy ? 'Preparing...' : 'Download Launcher'}</span>
+                    <span>{busyAction === 'dmg' ? 'Preparing...' : 'Build & Mount .dmg'}</span>
                   </button>
                 </div>
 
@@ -173,14 +230,14 @@ export function MacMountModal({
                   </p>
                   <div className="flex items-center gap-2 rounded-md border border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] px-3 py-2">
                     <code className="text-[11px] font-mono text-[#111827] dark:text-[#F3F4F6] truncate flex-1">
-                      {NATIVE_LAUNCH_CMD}
+                      {DMG_LAUNCH_CMD}
                     </code>
                     <button
                       type="button"
-                      onClick={() => copyValue('native-cmd', NATIVE_LAUNCH_CMD)}
+                      onClick={() => copyValue('dmg-cmd', DMG_LAUNCH_CMD)}
                       className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-[#E5E7EB] dark:border-[#2A2C32] text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F3F4F6] dark:hover:bg-[#23252B] shrink-0"
                     >
-                      {copiedField === 'native-cmd' ? (
+                      {copiedField === 'dmg-cmd' ? (
                         <>
                           <Check className="w-3 h-3 text-[#16A34A]" />
                           <span>Copied</span>
@@ -194,11 +251,57 @@ export function MacMountModal({
                     </button>
                   </div>
                   <p className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-                    Requires Node.js 18+ on your Mac (<span className="font-mono">brew install node</span>). Press <kbd className="font-mono">Ctrl+C</kbd> in Terminal anytime to cleanly unmount <span className="font-mono">~/TeleMount</span>.
+                    Requires Node.js 18+ (<span className="font-mono">brew install node</span>). Sign in inside the TeleMount window to auto-mount <span className="font-mono">~/TeleMount</span> in Finder.
                   </p>
                 </div>
               </div>
+
+              {/* Direct App Bundle & Standalone Launcher */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                <div className="rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] p-3.5 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-medium text-[#111827] dark:text-[#F9FAFB] flex items-center gap-1.5">
+                      <Laptop className="w-3.5 h-3.5 text-[#007AFF] shrink-0" />
+                      <span>TeleMount.app (.zip)</span>
+                    </p>
+                    <p className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF] mt-0.5">
+                      Unzip folder &amp; open <span className="font-mono">Open-TeleMount.command</span> or <span className="font-mono">TeleMount.app</span>.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => runDownload('appzip', onDownloadMacAppZip)}
+                    disabled={busyAction !== null}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#F3F4F6] dark:hover:bg-[#23252B] disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{busyAction === 'appzip' ? 'Packing...' : 'Download .zip'}</span>
+                  </button>
+                </div>
+
+                <div className="rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] p-3.5 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-medium text-[#111827] dark:text-[#F9FAFB] flex items-center gap-1.5">
+                      <Terminal className="w-3.5 h-3.5 text-[#6B7280] shrink-0" />
+                      <span>Terminal Mount Mode</span>
+                    </p>
+                    <p className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF] mt-0.5">
+                      Headless CLI mount at ~/TeleMount.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => runDownload('native', onDownloadLocalMacDrive)}
+                    disabled={busyAction !== null}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#F3F4F6] dark:hover:bg-[#23252B] disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{busyAction === 'native' ? 'Preparing...' : '.command'}</span>
+                  </button>
+                </div>
+              </div>
             </div>
+            )
           ) : activeTab === 'local' ? (
             <div className="space-y-4">
               <p className="text-sm text-[#4B5563] dark:text-[#9CA3AF] leading-relaxed">
@@ -282,7 +385,7 @@ export function MacMountModal({
                     <span>Why remote mount_webdav is blocked on private preview URLs</span>
                   </div>
                   <p className="leading-relaxed">
-                    Private preview URLs (<span className="font-mono">ais-dev-*.run.app</span>) require browser sign-in, which blocks remote macOS <span className="font-mono">mount_webdav</span>. Use the <strong>Native Mac Drive</strong> tab to mount directly on your Mac with zero errors, or deploy publicly (e.g. Cloudflare) to mount remotely via <kbd className="font-mono">⌘K</kbd>.
+                    Private preview URLs (<span className="font-mono">ais-dev-*.run.app</span>) require browser sign-in, which blocks remote macOS <span className="font-mono">mount_webdav</span>. Use the <strong>macOS App &amp; .dmg</strong> tab to mount directly on your Mac with zero errors, or host publicly via Cloudflare Tunnel to mount remotely via <kbd className="font-mono">⌘K</kbd>.
                   </p>
                 </div>
               )}
@@ -353,12 +456,12 @@ export function MacMountModal({
                   <div className="flex items-center gap-2 pt-1">
                     <button
                       type="button"
-                      onClick={handleDownloadScript}
-                      disabled={scriptBusy}
+                      onClick={() => runDownload('remote', onDownloadMountScript)}
+                      disabled={busyAction !== null}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] rounded-md transition-colors whitespace-nowrap"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>{scriptBusy ? 'Preparing...' : 'Download .command'}</span>
+                      <span>{busyAction === 'remote' ? 'Preparing...' : 'Download .command'}</span>
                     </button>
                     <button
                       type="button"

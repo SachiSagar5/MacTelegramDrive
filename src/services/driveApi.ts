@@ -38,8 +38,38 @@ function apiHeaders(extra: Record<string, string> = {}): Record<string, string> 
   };
 }
 
+async function safeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const method = (init?.method || 'GET').toUpperCase();
+  const canRetry = method === 'GET' || method === 'HEAD';
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < (canRetry ? 2 : 1); attempt++) {
+    try {
+      return await fetch(input, init);
+    } catch (err) {
+      if (init?.signal?.aborted) {
+        throw err;
+      }
+      lastError = err;
+      if (attempt === 0 && canRetry) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+    }
+  }
+
+  const msg = lastError instanceof Error ? lastError.message : '';
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+    throw new DriveApiError(
+      'Unable to reach the TeleMount server. Make sure TeleMount is running and try again.',
+      { code: 'NETWORK_UNREACHABLE' }
+    );
+  }
+  throw lastError instanceof Error ? lastError : new DriveApiError('Network request failed.');
+}
+
 export async function fetchAuthConfig(): Promise<AuthConfigResponse> {
-  const res = await fetch('/api/auth/config', { credentials: 'include' });
+  const res = await safeFetch('/api/auth/config', { credentials: 'include' });
   return parseJsonResponse<AuthConfigResponse>(res);
 }
 
@@ -53,7 +83,7 @@ export async function restoreActiveSession(): Promise<
       mountInfo: WebDavMountInfo;
     }
 > {
-  const res = await fetch('/api/auth/session', {
+  const res = await safeFetch('/api/auth/session', {
     credentials: 'include',
     headers: apiHeaders(),
   });
@@ -65,7 +95,7 @@ export async function sendTelegramCode(phone: string): Promise<{
   phoneNumber: string;
   timeout: number;
 }> {
-  const res = await fetch('/api/auth/send-code', {
+  const res = await safeFetch('/api/auth/send-code', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
@@ -88,7 +118,7 @@ export async function verifyTelegramCode(
       mountInfo: WebDavMountInfo | null;
     }
 > {
-  const res = await fetch('/api/auth/verify-code', {
+  const res = await safeFetch('/api/auth/verify-code', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
@@ -102,7 +132,7 @@ export async function startTelegramQrLogin(): Promise<{
   qrUrl: string;
   expires: number;
 }> {
-  const res = await fetch('/api/auth/qr/start', {
+  const res = await safeFetch('/api/auth/qr/start', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
@@ -123,7 +153,7 @@ export async function pollTelegramQrLogin(qrFlowId: string): Promise<
     }
   | { status: 'expired'; error: string }
 > {
-  const res = await fetch(`/api/auth/qr/status/${encodeURIComponent(qrFlowId)}`, {
+  const res = await safeFetch(`/api/auth/qr/status/${encodeURIComponent(qrFlowId)}`, {
     credentials: 'include',
     headers: apiHeaders(),
   });
@@ -139,7 +169,7 @@ export async function verifyTelegramQrPassword(
   lastSyncedAt: string;
   mountInfo: WebDavMountInfo | null;
 }> {
-  const res = await fetch('/api/auth/qr/password', {
+  const res = await safeFetch('/api/auth/qr/password', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
@@ -149,7 +179,7 @@ export async function verifyTelegramQrPassword(
 }
 
 export async function cancelTelegramQrLogin(qrFlowId: string): Promise<void> {
-  await fetch('/api/auth/qr/cancel', {
+  await safeFetch('/api/auth/qr/cancel', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
@@ -158,7 +188,7 @@ export async function cancelTelegramQrLogin(qrFlowId: string): Promise<void> {
 }
 
 export async function logoutTelegram(): Promise<void> {
-  await fetch('/api/auth/logout', {
+  await safeFetch('/api/auth/logout', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders(),
@@ -169,7 +199,7 @@ export async function syncDriveFromTelegram(): Promise<{
   items: DriveItem[];
   lastSyncedAt: string;
 }> {
-  const res = await fetch('/api/drive/sync', {
+  const res = await safeFetch('/api/drive/sync', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders(),
@@ -181,7 +211,7 @@ export async function createDriveFolder(
   name: string,
   parentId: string | null
 ): Promise<{ item: DriveItem; items: DriveItem[]; lastSyncedAt: string }> {
-  const res = await fetch('/api/drive/folder', {
+  const res = await safeFetch('/api/drive/folder', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
@@ -195,7 +225,7 @@ export async function createDriveTextFile(
   content: string,
   parentId: string | null
 ): Promise<{ item: DriveItem; items: DriveItem[]; lastSyncedAt: string }> {
-  const res = await fetch('/api/drive/file/create', {
+  const res = await safeFetch('/api/drive/file/create', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
@@ -213,7 +243,7 @@ export async function initResumableUploadApi(params: {
   parentId: string | null;
   lastModified: number;
 }): Promise<ResumableUploadInitResponse> {
-  const res = await fetch('/api/drive/uploads/init', {
+  const res = await safeFetch('/api/drive/uploads/init', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
@@ -228,7 +258,7 @@ export async function uploadChunkApi(
   chunk: Blob,
   signal?: AbortSignal
 ): Promise<{ uploadedBytes: number; totalBytes: number }> {
-  const res = await fetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`, {
+  const res = await safeFetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`, {
     method: 'PUT',
     credentials: 'include',
     headers: apiHeaders({ 'Content-Type': 'application/octet-stream' }),
@@ -241,7 +271,7 @@ export async function uploadChunkApi(
 export async function completeResumableUploadApi(
   uploadId: string
 ): Promise<ResumableUploadStatusResponse> {
-  const res = await fetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}/complete`, {
+  const res = await safeFetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}/complete`, {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders(),
@@ -253,7 +283,7 @@ export async function getResumableUploadStatusApi(
   uploadId: string,
   signal?: AbortSignal
 ): Promise<ResumableUploadStatusResponse> {
-  const res = await fetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}/status`, {
+  const res = await safeFetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}/status`, {
     credentials: 'include',
     headers: apiHeaders(),
     signal,
@@ -262,7 +292,7 @@ export async function getResumableUploadStatusApi(
 }
 
 export async function cancelResumableUploadApi(uploadId: string): Promise<void> {
-  await fetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}`, {
+  await safeFetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}`, {
     method: 'DELETE',
     credentials: 'include',
     headers: apiHeaders(),
@@ -278,7 +308,7 @@ export async function uploadFileToTelegramDrive(
   if (parentId) {
     form.append('parentId', parentId);
   }
-  const res = await fetch('/api/drive/upload', {
+  const res = await safeFetch('/api/drive/upload', {
     method: 'POST',
     credentials: 'include',
     headers: apiHeaders(),
@@ -297,7 +327,7 @@ export async function updateDriveItem(
     content?: string;
   }
 ): Promise<{ item: DriveItem; items: DriveItem[]; lastSyncedAt: string }> {
-  const res = await fetch(`/api/drive/item/${encodeURIComponent(itemId)}`, {
+  const res = await safeFetch(`/api/drive/item/${encodeURIComponent(itemId)}`, {
     method: 'PUT',
     credentials: 'include',
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
@@ -310,7 +340,7 @@ export async function deleteDriveItem(
   itemId: string,
   permanent = false
 ): Promise<{ items: DriveItem[]; lastSyncedAt: string }> {
-  const res = await fetch(
+  const res = await safeFetch(
     `/api/drive/item/${encodeURIComponent(itemId)}${permanent ? '?permanent=true' : ''}`,
     {
       method: 'DELETE',
@@ -322,7 +352,7 @@ export async function deleteDriveItem(
 }
 
 export async function fetchDriveFileBlob(itemId: string, download = false): Promise<Blob> {
-  const res = await fetch(
+  const res = await safeFetch(
     `/api/drive/file/${encodeURIComponent(itemId)}/content${download ? '?download=1' : ''}`,
     {
       credentials: 'include',
@@ -342,7 +372,7 @@ export async function fetchDriveFileRangeChunk(
   end: number,
   signal?: AbortSignal
 ): Promise<{ data: Uint8Array; start: number; end: number; totalSize: number }> {
-  const res = await fetch(`/api/drive/file/${encodeURIComponent(itemId)}/content?download=1`, {
+  const res = await safeFetch(`/api/drive/file/${encodeURIComponent(itemId)}/content?download=1`, {
     credentials: 'include',
     headers: apiHeaders({ Range: `bytes=${start}-${end}` }),
     signal,
@@ -378,7 +408,7 @@ export async function fetchDriveFileRangeChunk(
 }
 
 export async function downloadMacMountScript(): Promise<void> {
-  const res = await fetch('/api/mac/mount-script', {
+  const res = await safeFetch('/api/mac/mount-script', {
     credentials: 'include',
     headers: apiHeaders(),
   });
@@ -397,7 +427,7 @@ export async function downloadMacMountScript(): Promise<void> {
 }
 
 export async function downloadLocalMacDriveScript(): Promise<void> {
-  const res = await fetch('/api/mac/local-drive-script', {
+  const res = await safeFetch('/api/mac/local-drive-script', {
     credentials: 'include',
     headers: apiHeaders(),
   });
@@ -413,4 +443,79 @@ export async function downloadLocalMacDriveScript(): Promise<void> {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function downloadMacDmgBuilderScript(): Promise<void> {
+  const res = await safeFetch('/api/mac/dmg-builder-script', {
+    credentials: 'include',
+    headers: apiHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error('Could not generate macOS DMG builder.');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'Build-TeleMount-DMG.command';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function downloadMacAppZip(): Promise<void> {
+  const res = await safeFetch('/api/mac/app-zip', {
+    credentials: 'include',
+    headers: apiHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error('Could not download TeleMount.app package.');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'TeleMount-macOS.zip';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function fetchDesktopMountStatus(): Promise<{
+  desktopMode: boolean;
+  mounted: boolean;
+  mountPoint: string;
+}> {
+  const res = await safeFetch('/api/mac/desktop-status', {
+    credentials: 'include',
+    headers: apiHeaders(),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function triggerDesktopFinderMount(): Promise<{
+  mounted: boolean;
+  mountPoint: string;
+  error?: string;
+}> {
+  const res = await safeFetch('/api/mac/desktop-mount', {
+    method: 'POST',
+    credentials: 'include',
+    headers: apiHeaders(),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function triggerDesktopFinderUnmount(): Promise<{
+  mounted: boolean;
+  mountPoint: string;
+}> {
+  const res = await safeFetch('/api/mac/desktop-unmount', {
+    method: 'POST',
+    credentials: 'include',
+    headers: apiHeaders(),
+  });
+  return parseJsonResponse(res);
 }

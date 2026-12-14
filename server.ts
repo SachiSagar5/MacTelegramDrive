@@ -1,10 +1,19 @@
 import 'dotenv/config';
+import { execFile, execFileSync } from 'child_process';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import multer from 'multer';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+
+// Prevent transient GramJS WebSocket / MTProto background rejections from crashing the server
+process.on('unhandledRejection', (reason) => {
+  console.warn('[TeleMount] Unhandled promise rejection:', reason instanceof Error ? reason.message : reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[TeleMount] Uncaught exception:', err instanceof Error ? err.message : err);
+});
 import {
   type ActiveSession,
   TelegramAuthError,
@@ -36,14 +45,93 @@ import {
   writeResumableUploadChunk,
 } from './server/telegramDrive.ts';
 import { createWebDavRouter } from './server/webdav.ts';
+import { buildMacAppZipBuffer, buildMacDmgGeneratorCommand } from './server/macPackager.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const SESSION_COOKIE_NAME = 'telemount_sid';
+const IS_MAC_DESKTOP_MODE = process.env.TELEMOUNT_DESKTOP_MODE === '1' && process.platform === 'darwin';
+const DESKTOP_MOUNT_POINT = process.env.MOUNT_POINT?.trim() || path.join(os.homedir(), 'TeleMount');
+const PORT = Number.parseInt(process.env.PORT || '3000', 10);
+
 const MULTER_TMP_DIR = path.resolve(os.tmpdir(), 'telemount-multipart');
 if (!fs.existsSync(MULTER_TMP_DIR)) {
   fs.mkdirSync(MULTER_TMP_DIR, { recursive: true });
+}
+
+function isDesktopDriveMounted(): boolean {
+  if (!IS_MAC_DESKTOP_MODE) return false;
+  try {
+    const out = execFileSync('mount', [], { encoding: 'utf8' });
+    return out.includes(` on ${DESKTOP_MOUNT_POINT} `);
+  } catch {
+    return false;
+  }
+}
+
+function unmountDesktopFinderDrive(): void {
+  if (!IS_MAC_DESKTOP_MODE || !isDesktopDriveMounted()) return;
+  try {
+    execFileSync('umount', [DESKTOP_MOUNT_POINT], { stdio: 'ignore' });
+  } catch {
+    try {
+      execFileSync('diskutil', ['unmount', 'force', DESKTOP_MOUNT_POINT], { stdio: 'ignore' });
+    } catch {
+      // Ignore if already unmounted
+    }
+  }
+}
+
+let desktopMountInFlight: Promise<{ mounted: boolean; mountPoint: string; error?: string }> | null = null;
+
+async function ensureDesktopFinderMounted(
+  session: ActiveSession,
+  openInFinder = false
+): Promise<{ mounted: boolean; mountPoint: string; error?: string }> {
+  if (!IS_MAC_DESKTOP_MODE) {
+    return { mounted: false, mountPoint: DESKTOP_MOUNT_POINT, error: 'Not running in macOS desktop mode.' };
+  }
+  if (desktopMountInFlight) return desktopMountInFlight;
+
+  desktopMountInFlight = (async () => {
+    try {
+      if (isDesktopDriveMounted()) {
+        try {
+          fs.readdirSync(DESKTOP_MOUNT_POINT);
+          if (openInFinder) execFile('open', [DESKTOP_MOUNT_POINT], () => undefined);
+          return { mounted: true, mountPoint: DESKTOP_MOUNT_POINT };
+        } catch {
+          unmountDesktopFinderDrive();
+        }
+      }
+
+      fs.mkdirSync(DESKTOP_MOUNT_POINT, { recursive: true });
+      const authUrl = `http://${encodeURIComponent(session.webdavUser)}:${encodeURIComponent(session.webdavPass)}@127.0.0.1:${PORT}/webdav`;
+
+      await new Promise<void>((resolve, reject) => {
+        execFile('mount_webdav', ['-v', 'TeleMount', authUrl, DESKTOP_MOUNT_POINT], (err, _stdout, stderr) => {
+          if (err) {
+            reject(new Error(stderr?.trim() || err.message));
+            return;
+          }
+          resolve();
+        });
+      });
+
+      if (openInFinder) {
+        execFile('open', [DESKTOP_MOUNT_POINT], () => undefined);
+      }
+      return { mounted: true, mountPoint: DESKTOP_MOUNT_POINT };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to mount ~/TeleMount in Finder.';
+      return { mounted: false, mountPoint: DESKTOP_MOUNT_POINT, error: msg };
+    } finally {
+      desktopMountInFlight = null;
+    }
+  })();
+
+  return desktopMountInFlight;
 }
 
 // Disk-backed multer without artificial 50 MB cap for direct multipart uploads
@@ -171,11 +259,18 @@ async function startServer() {
   // JSON parsing for API routes
   app.use('/api', express.json({ limit: '25mb' }));
 
+  // Fast liveness probe for macOS Desktop App launcher & container health checks
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, desktopMode: IS_MAC_DESKTOP_MODE });
+  });
+
   // Auth configuration check (exposes no secrets)
   app.get('/api/auth/config', (req: Request, res: Response) => {
     res.json({
       telegramConfigured: isTelegramConfigured(),
       appUrl: getBaseUrl(req),
+      desktopMode: IS_MAC_DESKTOP_MODE,
+      desktopMountPoint: IS_MAC_DESKTOP_MODE ? DESKTOP_MOUNT_POINT : undefined,
     });
   });
 
@@ -185,6 +280,9 @@ async function startServer() {
     if (!session) {
       res.json({ authenticated: false });
       return;
+    }
+    if (IS_MAC_DESKTOP_MODE) {
+      void ensureDesktopFinderMounted(session, false);
     }
     res.json({
       authenticated: true,
@@ -245,6 +343,9 @@ async function startServer() {
 
       // Persist session securely across page refreshes using an HttpOnly cookie
       setSessionCookie(req, res, result.token);
+      if (IS_MAC_DESKTOP_MODE && session) {
+        void ensureDesktopFinderMounted(session, true);
+      }
 
       res.json({
         requiresPassword: false,
@@ -285,6 +386,9 @@ async function startServer() {
         const session = getSessionByToken(result.token);
         const mountInfo = session ? getWebDavMountInfo(session, getBaseUrl(req)) : null;
         setSessionCookie(req, res, result.token);
+        if (IS_MAC_DESKTOP_MODE && session) {
+          void ensureDesktopFinderMounted(session, true);
+        }
         res.json({
           status: 'authorized',
           account: result.account,
@@ -313,6 +417,9 @@ async function startServer() {
       const session = getSessionByToken(result.token);
       const mountInfo = session ? getWebDavMountInfo(session, getBaseUrl(req)) : null;
       setSessionCookie(req, res, result.token);
+      if (IS_MAC_DESKTOP_MODE && session) {
+        void ensureDesktopFinderMounted(session, true);
+      }
       res.json({
         account: result.account,
         items: result.items,
@@ -335,6 +442,9 @@ async function startServer() {
 
   app.post('/api/auth/logout', requireAuth, async (req: Request, res: Response) => {
     const session = (req as Request & { driveSession: ActiveSession }).driveSession;
+    if (IS_MAC_DESKTOP_MODE) {
+      unmountDesktopFinderDrive();
+    }
     await logoutSession(session.token);
     clearSessionCookie(req, res);
     res.json({ ok: true });
@@ -711,6 +821,56 @@ exec node "$APP_DIR/mac-drive.mjs"
     }
   });
 
+  // Downloadable native macOS .dmg builder (.command) using Apple hdiutil to create ~/Desktop/TeleMount-macOS.dmg
+  // and immediately mount ~/TeleMount in Finder (zero server secrets embedded).
+  app.get('/api/mac/dmg-builder-script', requireAuth, (_req: Request, res: Response) => {
+    try {
+      const script = buildMacDmgGeneratorCommand(__dirname);
+      res.setHeader('Content-Type', 'application/x-sh; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="Build-TeleMount-DMG.command"');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(script);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to generate macOS DMG builder.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Downloadable ready-to-run TeleMount.app bundle inside a UNIX-permission .zip for macOS Archive Utility
+  app.get('/api/mac/app-zip', requireAuth, (_req: Request, res: Response) => {
+    try {
+      const zipBuffer = buildMacAppZipBuffer(__dirname);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="TeleMount-macOS.zip"');
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(zipBuffer);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to package TeleMount.app.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Native macOS Desktop App endpoints: mount / open / unmount ~/TeleMount directly in Finder
+  app.get('/api/mac/desktop-status', requireAuth, (_req: Request, res: Response) => {
+    res.json({
+      desktopMode: IS_MAC_DESKTOP_MODE,
+      mounted: isDesktopDriveMounted(),
+      mountPoint: DESKTOP_MOUNT_POINT,
+    });
+  });
+
+  app.post('/api/mac/desktop-mount', requireAuth, async (req: Request, res: Response) => {
+    const session = (req as Request & { driveSession: ActiveSession }).driveSession;
+    const result = await ensureDesktopFinderMounted(session, true);
+    res.status(result.mounted ? 200 : 500).json(result);
+  });
+
+  app.post('/api/mac/desktop-unmount', requireAuth, (_req: Request, res: Response) => {
+    unmountDesktopFinderDrive();
+    res.json({ mounted: false, mountPoint: DESKTOP_MOUNT_POINT });
+  });
+
   // Mount Vite dev server or production static files
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -727,10 +887,19 @@ exec node "$APP_DIR/mac-drive.mjs"
     });
   }
 
-  const PORT = Number.parseInt(process.env.PORT || '3000', 10);
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`TeleMount server listening on http://0.0.0.0:${PORT}`);
+  const LISTEN_HOST = IS_MAC_DESKTOP_MODE ? '127.0.0.1' : '0.0.0.0';
+  app.listen(PORT, LISTEN_HOST, () => {
+    console.log(`TeleMount server listening on http://${LISTEN_HOST}:${PORT}`);
   });
+
+  if (IS_MAC_DESKTOP_MODE) {
+    const handleExit = () => {
+      unmountDesktopFinderDrive();
+      process.exit(0);
+    };
+    process.on('SIGINT', handleExit);
+    process.on('SIGTERM', handleExit);
+  }
 }
 
 startServer().catch((err) => {

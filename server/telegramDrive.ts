@@ -59,7 +59,13 @@ const UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks (resumable, Cloud Run 
 const TELEGRAM_MAX_PART_BYTES = 1900 * 1024 * 1024; // 1.9 GiB per Telegram message (Tele2Drive-style splitting for >2 GB files)
 const UPLOAD_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours resume window
 const UPLOAD_TMP_DIR = path.resolve(os.tmpdir(), 'telemount-uploads');
-const PERSISTED_SESSIONS_FILE = path.resolve(os.tmpdir(), 'telemount-sessions.enc.json');
+const DATA_STORE_DIR = process.env.TELEMOUNT_DATA_DIR?.trim()
+  ? path.resolve(process.env.TELEMOUNT_DATA_DIR.trim())
+  : os.tmpdir();
+if (!fs.existsSync(DATA_STORE_DIR)) {
+  fs.mkdirSync(DATA_STORE_DIR, { recursive: true, mode: 0o700 });
+}
+const PERSISTED_SESSIONS_FILE = path.resolve(DATA_STORE_DIR, 'telemount-sessions.enc.json');
 
 export class TelegramAuthError extends Error {
   code: string;

@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "mac:mount": "node scripts/mac-drive.mjs",
+    "mac:dmg": "bash scripts/build-mac-dmg.sh",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

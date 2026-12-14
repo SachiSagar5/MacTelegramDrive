@@ -52,6 +52,8 @@ export interface WebDavMountInfo {
 export interface AuthConfigResponse {
   telegramConfigured: boolean;
   appUrl: string;
+  desktopMode?: boolean;
+  desktopMountPoint?: string;
 }
 
 export interface ResumableUploadInitResponse {

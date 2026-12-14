@@ -28,8 +28,11 @@ import {
   createDriveTextFile,
   deleteDriveItem,
   downloadLocalMacDriveScript,
+  downloadMacAppZip,
+  downloadMacDmgBuilderScript,
   downloadMacMountScript,
   fetchAuthConfig,
+  fetchDesktopMountStatus,
   fetchDriveFileBlob,
   fetchDriveFileRangeChunk,
   getResumableUploadStatusApi,
@@ -37,6 +40,8 @@ import {
   logoutTelegram,
   restoreActiveSession,
   syncDriveFromTelegram,
+  triggerDesktopFinderMount,
+  triggerDesktopFinderUnmount,
   updateDriveItem,
   uploadChunkApi,
 } from './services/driveApi';
@@ -103,11 +108,33 @@ export default function App() {
   const [mode, setMode] = useState<'none' | 'telegram' | 'local'>('none');
   const [account, setAccount] = useState<TelegramAccountInfo | null>(null);
   const [mountInfo, setMountInfo] = useState<WebDavMountInfo | null>(null);
+  const [desktopMounted, setDesktopMounted] = useState(false);
 
   // Local Mac folder handle (works standalone OR linked for live two-way sync with Telegram)
   const [localDirHandle, setLocalDirHandle] = useState<FSDirectoryHandle | null>(null);
   const [localFileHandles, setLocalFileHandles] = useState<Map<string, FSFileHandle>>(() => new Map());
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
+
+  useEffect(() => {
+    if (!authConfig?.desktopMode || mode !== 'telegram') {
+      setDesktopMounted(false);
+      return;
+    }
+    let active = true;
+    const refreshStatus = () => {
+      fetchDesktopMountStatus()
+        .then((res) => {
+          if (active) setDesktopMounted(res.mounted);
+        })
+        .catch(() => undefined);
+    };
+    refreshStatus();
+    const timer = window.setInterval(refreshStatus, 8000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [authConfig?.desktopMode, mode]);
 
   // Drive state
   const [items, setItems] = useState<DriveItem[]>([]);
@@ -1252,10 +1279,35 @@ export default function App() {
       {mountModalOpen && (
         <MacMountModal
           mountInfo={mountInfo}
+          desktopMode={Boolean(authConfig?.desktopMode)}
+          desktopMountPoint={authConfig?.desktopMountPoint ?? '~/TeleMount'}
+          desktopMounted={desktopMounted}
           localFolderName={localDirHandle?.name ?? null}
           autoSyncEnabled={autoSyncEnabled}
           syncingLocal={syncing}
           onToggleAutoSync={() => setAutoSyncEnabled((v) => !v)}
+          onDesktopMountFinder={async () => {
+            const res = await triggerDesktopFinderMount();
+            setDesktopMounted(res.mounted);
+            if (res.mounted) {
+              notify(`Opened ${res.mountPoint} in Finder`);
+            } else {
+              notify(res.error || 'Could not mount ~/TeleMount in Finder.', 'error');
+            }
+          }}
+          onDesktopUnmountFinder={async () => {
+            await triggerDesktopFinderUnmount();
+            setDesktopMounted(false);
+            notify('Unmounted ~/TeleMount from Finder');
+          }}
+          onDownloadMacDmgBuilder={async () => {
+            await downloadMacDmgBuilderScript();
+            notify('Downloaded Build-TeleMount-DMG.command');
+          }}
+          onDownloadMacAppZip={async () => {
+            await downloadMacAppZip();
+            notify('Downloaded TeleMount-macOS.zip');
+          }}
           onDownloadLocalMacDrive={async () => {
             await downloadLocalMacDriveScript();
             notify('Downloaded TeleMount-Mac-Drive.command');
