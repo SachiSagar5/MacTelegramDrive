@@ -12,6 +12,8 @@ export interface DriveItem {
   starred: boolean;
   trashed: boolean;
   telegramMessageId?: number;
+  telegramChatId?: string;
+  sourceKind?: 'drive' | 'saved_messages' | 'private_channel';
   revision?: number;
   origin?: 'telegram' | 'local';
 }
@@ -37,11 +39,59 @@ export interface WebDavMountInfo {
   password: string;
   mountPoint: string;
   terminalCommand: string;
+  isPrivatePreviewHost: boolean;
 }
 
 export interface AuthConfigResponse {
   telegramConfigured: boolean;
   appUrl: string;
+}
+
+export interface ResumableUploadInitResponse {
+  uploadId: string;
+  uploadedBytes: number;
+  totalBytes: number;
+  chunkSize: number;
+  resumed: boolean;
+  state: 'uploading' | 'syncing_telegram' | 'completed' | 'error';
+}
+
+export interface ResumableUploadStatusResponse {
+  uploadId: string;
+  fileName: string;
+  uploadedBytes: number;
+  totalBytes: number;
+  state: 'uploading' | 'syncing_telegram' | 'completed' | 'error';
+  telegramProgress: number;
+  error?: string;
+  item?: DriveItem;
+  items?: DriveItem[];
+  lastSyncedAt?: string;
+}
+
+export type TransferDirection = 'upload' | 'download';
+export type TransferState =
+  | 'queued'
+  | 'active'
+  | 'syncing_telegram'
+  | 'paused'
+  | 'completed'
+  | 'error'
+  | 'canceled';
+
+export interface TransferTask {
+  id: string;
+  direction: TransferDirection;
+  fileName: string;
+  totalBytes: number;
+  transferredBytes: number;
+  telegramProgress?: number;
+  state: TransferState;
+  speedBytesPerSec: number;
+  error?: string;
+  resumed?: boolean;
+  uploadId?: string;
+  itemId?: string;
 }
 
 export type ViewMode = 'list' | 'grid' | 'columns';

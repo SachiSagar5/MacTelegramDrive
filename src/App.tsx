@@ -17,20 +17,27 @@ import type {
   DriveItem,
   SidebarSection,
   TelegramAccountInfo,
+  TransferTask,
   ViewMode,
   WebDavMountInfo,
 } from './types/drive';
 import {
+  cancelResumableUploadApi,
+  completeResumableUploadApi,
   createDriveFolder,
   createDriveTextFile,
   deleteDriveItem,
   downloadMacMountScript,
   fetchAuthConfig,
   fetchDriveFileBlob,
+  fetchDriveFileRangeChunk,
+  getResumableUploadStatusApi,
+  initResumableUploadApi,
   logoutTelegram,
+  restoreActiveSession,
   syncDriveFromTelegram,
   updateDriveItem,
-  uploadFileToTelegramDrive,
+  uploadChunkApi,
 } from './services/driveApi';
 import {
   type FSDirectoryHandle,
@@ -48,11 +55,35 @@ import { FileViewport } from './components/FileViewport';
 import { FileEditorModal, InspectorPanel } from './components/InspectorAndEditor';
 import { MacMountModal } from './components/MacMountModal';
 import { MoveModal, NewDocumentModal, NewFolderModal, RenameModal } from './components/ActionModals';
+import { TransferManager } from './components/TransferManager';
 
 interface ToastMessage {
   kind: 'info' | 'error';
   text: string;
 }
+
+interface UploadRuntime {
+  file: File;
+  parentId: string | null;
+  uploadId?: string;
+  chunkSize: number;
+  uploadedBytes: number;
+  paused: boolean;
+  canceled: boolean;
+  abortController: AbortController | null;
+}
+
+interface DownloadRuntime {
+  item: DriveItem;
+  totalBytes: number;
+  downloadedBytes: number;
+  chunks: BlobPart[];
+  paused: boolean;
+  canceled: boolean;
+  abortController: AbortController | null;
+}
+
+const DOWNLOAD_RANGE_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB resumable download chunks
 
 export default function App() {
   // Appearance state
@@ -65,16 +96,17 @@ export default function App() {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
 
-  // Auth & workspace mode state (session token held strictly in memory)
+  // Auth & workspace mode state (session persisted via server HttpOnly cookie)
+  const [bootingSession, setBootingSession] = useState(true);
   const [authConfig, setAuthConfig] = useState<AuthConfigResponse | null>(null);
   const [mode, setMode] = useState<'none' | 'telegram' | 'local'>('none');
-  const [token, setToken] = useState<string | null>(null);
   const [account, setAccount] = useState<TelegramAccountInfo | null>(null);
   const [mountInfo, setMountInfo] = useState<WebDavMountInfo | null>(null);
 
-  // Local Mac folder handle (works standalone OR linked for two-way sync with Telegram)
+  // Local Mac folder handle (works standalone OR linked for live two-way sync with Telegram)
   const [localDirHandle, setLocalDirHandle] = useState<FSDirectoryHandle | null>(null);
   const [localFileHandles, setLocalFileHandles] = useState<Map<string, FSFileHandle>>(() => new Map());
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
 
   // Drive state
   const [items, setItems] = useState<DriveItem[]>([]);
@@ -88,6 +120,12 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
+  // Resumable Upload & Download transfer manager state
+  const [transfers, setTransfers] = useState<TransferTask[]>([]);
+  const uploadRuntimesRef = useRef<Map<string, UploadRuntime>>(new Map());
+  const downloadRuntimesRef = useRef<Map<string, DownloadRuntime>>(new Map());
+  const syncingRef = useRef(false);
+
   // Modals
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [newDocOpen, setNewDocOpen] = useState(false);
@@ -98,10 +136,31 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Boot: restore active Telegram session from HttpOnly cookie so page refresh never logs user out
   useEffect(() => {
-    fetchAuthConfig()
-      .then(setAuthConfig)
-      .catch(() => setAuthConfig({ telegramConfigured: false, appUrl: window.location.origin }));
+    let active = true;
+    Promise.all([
+      fetchAuthConfig().catch(() => ({ telegramConfigured: false, appUrl: window.location.origin })),
+      restoreActiveSession().catch(() => ({ authenticated: false as const })),
+    ])
+      .then(([cfg, sessionRes]) => {
+        if (!active) return;
+        setAuthConfig(cfg);
+        if (sessionRes.authenticated) {
+          setAccount(sessionRes.account);
+          setItems(sessionRes.items);
+          setMountInfo(sessionRes.mountInfo);
+          setMode('telegram');
+          setActiveSection('drive');
+        }
+      })
+      .finally(() => {
+        if (active) setBootingSession(false);
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   function notify(text: string, kind: 'info' | 'error' = 'info') {
@@ -109,6 +168,267 @@ export default function App() {
     setTimeout(() => {
       setToast((prev) => (prev?.text === text ? null : prev));
     }, 4200);
+  }
+
+  function updateTransferTask(id: string, patch: Partial<TransferTask>) {
+    setTransfers((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+  }
+
+  // --- Resumable Chunked Upload Execution (No file size limit) ---
+  async function runResumableUpload(taskId: string) {
+    const rt = uploadRuntimesRef.current.get(taskId);
+    if (!rt || rt.canceled) return;
+
+    rt.paused = false;
+    updateTransferTask(taskId, { state: 'active', error: undefined });
+
+    try {
+      // Step 1: Initialize or resume existing upload session on server
+      if (!rt.uploadId) {
+        const init = await initResumableUploadApi({
+          fileName: rt.file.name,
+          fileSize: rt.file.size,
+          mimeType: rt.file.type || 'application/octet-stream',
+          parentId: rt.parentId,
+          lastModified: rt.file.lastModified || 0,
+        });
+        rt.uploadId = init.uploadId;
+        rt.chunkSize = init.chunkSize;
+        rt.uploadedBytes = init.uploadedBytes;
+        updateTransferTask(taskId, {
+          uploadId: init.uploadId,
+          transferredBytes: init.uploadedBytes,
+          resumed: init.resumed,
+        });
+      } else {
+        // Query server for exact persisted byte offset before resuming
+        const status = await getResumableUploadStatusApi(rt.uploadId);
+        rt.uploadedBytes = status.uploadedBytes;
+        updateTransferTask(taskId, {
+          transferredBytes: status.uploadedBytes,
+          resumed: status.uploadedBytes > 0,
+        });
+        if (status.state === 'completed' && status.items) {
+          setItems(status.items);
+          updateTransferTask(taskId, { state: 'completed', transferredBytes: rt.file.size, telegramProgress: 1 });
+          return;
+        }
+      }
+
+      // Step 2: Stream file in resumable chunks
+      while (rt.uploadedBytes < rt.file.size) {
+        if (rt.paused || rt.canceled) return;
+        const start = rt.uploadedBytes;
+        const end = Math.min(rt.file.size, start + rt.chunkSize);
+        const slice = rt.file.slice(start, end);
+
+        const controller = new AbortController();
+        rt.abortController = controller;
+        const startedAt = performance.now();
+
+        const ack = await uploadChunkApi(rt.uploadId!, start, slice, controller.signal);
+        const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
+        const speed = Math.round((end - start) / elapsedSec);
+
+        rt.uploadedBytes = ack.uploadedBytes;
+        rt.abortController = null;
+        updateTransferTask(taskId, {
+          transferredBytes: rt.uploadedBytes,
+          speedBytesPerSec: speed,
+        });
+      }
+
+      if (rt.paused || rt.canceled) return;
+
+      // Step 3: Trigger Telegram MTProto disk-streamed sync & poll real-time progress
+      updateTransferTask(taskId, {
+        state: 'syncing_telegram',
+        transferredBytes: rt.file.size,
+        speedBytesPerSec: 0,
+      });
+
+      await completeResumableUploadApi(rt.uploadId!);
+
+      while (!rt.canceled) {
+        const status = await getResumableUploadStatusApi(rt.uploadId!);
+        updateTransferTask(taskId, {
+          telegramProgress: status.telegramProgress,
+        });
+
+        if (status.state === 'completed') {
+          if (status.items) {
+            setItems(status.items);
+          }
+          if (localDirHandle && status.items) {
+            const segs = getFolderPathSegments(status.items, rt.parentId);
+            await writeBlobToLocalFolder(localDirHandle, segs, rt.file.name, rt.file).catch(() => undefined);
+          }
+          updateTransferTask(taskId, {
+            state: 'completed',
+            telegramProgress: 1,
+            transferredBytes: rt.file.size,
+          });
+          notify(`Uploaded “${rt.file.name}” to Telegram Drive`);
+          return;
+        }
+
+        if (status.state === 'error') {
+          throw new Error(status.error || 'Telegram upload failed.');
+        }
+
+        await new Promise((r) => setTimeout(r, 650));
+      }
+    } catch (err: unknown) {
+      if (rt.paused || rt.canceled || (err instanceof Error && err.name === 'AbortError')) {
+        if (rt.paused && !rt.canceled) {
+          updateTransferTask(taskId, { state: 'paused', speedBytesPerSec: 0 });
+        }
+        return;
+      }
+      const message = err instanceof Error ? err.message : 'Upload interrupted';
+      updateTransferTask(taskId, { state: 'error', error: message, speedBytesPerSec: 0 });
+      notify(`Upload paused due to error: ${message}`, 'error');
+    } finally {
+      rt.abortController = null;
+    }
+  }
+
+  // --- Resumable Range Download Execution ---
+  async function runResumableDownload(taskId: string) {
+    const rt = downloadRuntimesRef.current.get(taskId);
+    if (!rt || rt.canceled) return;
+
+    rt.paused = false;
+    updateTransferTask(taskId, { state: 'active', error: undefined });
+
+    try {
+      if (rt.totalBytes === 0) {
+        const emptyBlob = new Blob([], { type: rt.item.mimeType || 'application/octet-stream' });
+        triggerBrowserSave(emptyBlob, rt.item.name);
+        updateTransferTask(taskId, { state: 'completed', transferredBytes: 0 });
+        return;
+      }
+
+      while (rt.downloadedBytes < rt.totalBytes) {
+        if (rt.paused || rt.canceled) return;
+        const start = rt.downloadedBytes;
+        const end = Math.min(rt.totalBytes - 1, start + DOWNLOAD_RANGE_CHUNK_BYTES - 1);
+
+        const controller = new AbortController();
+        rt.abortController = controller;
+        const startedAt = performance.now();
+
+        const part = await fetchDriveFileRangeChunk(rt.item.id, start, end, controller.signal);
+        const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
+        const speed = Math.round(part.data.byteLength / elapsedSec);
+
+        rt.chunks.push(part.data.slice().buffer);
+        rt.downloadedBytes += part.data.byteLength;
+        if (part.totalSize > 0) {
+          rt.totalBytes = part.totalSize;
+        }
+        rt.abortController = null;
+
+        updateTransferTask(taskId, {
+          transferredBytes: rt.downloadedBytes,
+          totalBytes: rt.totalBytes,
+          speedBytesPerSec: speed,
+        });
+
+        if (part.data.byteLength === 0) break;
+      }
+
+      if (rt.paused || rt.canceled) return;
+
+      const finalBlob = new Blob(rt.chunks, { type: rt.item.mimeType || 'application/octet-stream' });
+      triggerBrowserSave(finalBlob, rt.item.name);
+      rt.chunks = [];
+      updateTransferTask(taskId, {
+        state: 'completed',
+        transferredBytes: rt.totalBytes,
+        speedBytesPerSec: 0,
+      });
+      notify(`Downloaded “${rt.item.name}”`);
+    } catch (err: unknown) {
+      if (rt.paused || rt.canceled || (err instanceof Error && err.name === 'AbortError')) {
+        if (rt.paused && !rt.canceled) {
+          updateTransferTask(taskId, { state: 'paused', speedBytesPerSec: 0 });
+        }
+        return;
+      }
+      const message = err instanceof Error ? err.message : 'Download interrupted';
+      updateTransferTask(taskId, { state: 'error', error: message, speedBytesPerSec: 0 });
+      notify(`Download paused due to error: ${message}`, 'error');
+    } finally {
+      rt.abortController = null;
+    }
+  }
+
+  function triggerBrowserSave(blob: Blob, filename: string) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  function handlePauseTransfer(taskId: string) {
+    const up = uploadRuntimesRef.current.get(taskId);
+    if (up) {
+      up.paused = true;
+      up.abortController?.abort();
+      updateTransferTask(taskId, { state: 'paused', speedBytesPerSec: 0 });
+      return;
+    }
+    const dl = downloadRuntimesRef.current.get(taskId);
+    if (dl) {
+      dl.paused = true;
+      dl.abortController?.abort();
+      updateTransferTask(taskId, { state: 'paused', speedBytesPerSec: 0 });
+    }
+  }
+
+  function handleResumeTransfer(taskId: string) {
+    if (uploadRuntimesRef.current.has(taskId)) {
+      updateTransferTask(taskId, { resumed: true });
+      void runResumableUpload(taskId);
+      return;
+    }
+    if (downloadRuntimesRef.current.has(taskId)) {
+      updateTransferTask(taskId, { resumed: true });
+      void runResumableDownload(taskId);
+    }
+  }
+
+  async function handleCancelTransfer(taskId: string) {
+    const up = uploadRuntimesRef.current.get(taskId);
+    if (up) {
+      up.canceled = true;
+      up.abortController?.abort();
+      if (up.uploadId) {
+        await cancelResumableUploadApi(up.uploadId);
+      }
+      uploadRuntimesRef.current.delete(taskId);
+      updateTransferTask(taskId, { state: 'canceled', speedBytesPerSec: 0 });
+      return;
+    }
+    const dl = downloadRuntimesRef.current.get(taskId);
+    if (dl) {
+      dl.canceled = true;
+      dl.abortController?.abort();
+      dl.chunks = [];
+      downloadRuntimesRef.current.delete(taskId);
+      updateTransferTask(taskId, { state: 'canceled', speedBytesPerSec: 0 });
+    }
+  }
+
+  function handleClearFinishedTransfers() {
+    setTransfers((prev) =>
+      prev.filter((t) => t.state === 'active' || t.state === 'queued' || t.state === 'syncing_telegram' || t.state === 'paused')
+    );
   }
 
   // Open a real local macOS folder directly
@@ -142,7 +462,8 @@ export default function App() {
         setCurrentFolderId(null);
         notify(`Switched to local Mac folder “${handle.name}”`);
       } else {
-        notify(`Linked Mac folder “${handle.name}”. Click Sync to mirror files.`);
+        setAutoSyncEnabled(true);
+        notify(`Mounted Mac folder “${handle.name}” with live sync`);
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.name !== 'AbortError') {
@@ -152,32 +473,31 @@ export default function App() {
   }
 
   // Two-way sync between Telegram Drive and a linked local Mac folder
-  async function handleTwoWayMacSync() {
+  async function handleTwoWayMacSync(silent = false) {
+    if (syncingRef.current) return;
     if (!localDirHandle) {
-      await handleLinkLocalFolder();
+      if (!silent) await handleLinkLocalFolder();
       return;
     }
 
+    syncingRef.current = true;
     setSyncing(true);
     try {
       if (mode === 'local') {
         const scan = await scanLocalMacFolder(localDirHandle);
         setLocalFileHandles(scan.fileHandles);
         setItems(scan.items);
-        notify(`Refreshed local Mac folder “${localDirHandle.name}”`);
+        if (!silent) notify(`Refreshed local Mac folder “${localDirHandle.name}”`);
         return;
       }
 
-      if (!token) return;
-
       // 1. Pull latest Telegram Drive tree
-      const tgSync = await syncDriveFromTelegram(token);
+      const tgSync = await syncDriveFromTelegram();
       let latestItems = tgSync.items;
 
       // 2. Scan local Mac folder
       const localScan = await scanLocalMacFolder(localDirHandle);
 
-      // Helper to resolve/create folder path inside Telegram Drive
       const folderIdByPath = new Map<string, string>();
       function rebuildPathMap(list: DriveItem[]) {
         folderIdByPath.clear();
@@ -190,7 +510,7 @@ export default function App() {
       }
       rebuildPathMap(latestItems);
 
-      // Create any local folders missing in Telegram Drive
+      // Create local folders missing in Telegram Drive
       const localFolders = localScan.items
         .filter((entry) => entry.type === 'folder')
         .sort((a, b) => a.id.split('/').length - b.id.split('/').length);
@@ -202,13 +522,13 @@ export default function App() {
           const parts = relPath.split('/');
           const parentPath = parts.slice(0, -1).join('/').toLowerCase();
           const parentId = parentPath ? folderIdByPath.get(parentPath) ?? null : null;
-          const res = await createDriveFolder(token, localFolder.name, parentId);
+          const res = await createDriveFolder(localFolder.name, parentId);
           latestItems = res.items;
           rebuildPathMap(latestItems);
         }
       }
 
-      // Upload local Mac files missing or newer than Telegram Drive
+      // Queue resumable uploads for new/newer Mac files
       let pushedCount = 0;
       const localFiles = localScan.items.filter((entry) => entry.type === 'file');
       const localRelPaths = new Set<string>();
@@ -231,18 +551,41 @@ export default function App() {
         const localTime = new Date(localFile.updatedAt).getTime();
         const tgTime = existingTg ? new Date(existingTg.updatedAt).getTime() : 0;
 
-        if (!existingTg || localTime > tgTime + 2000) {
+        if (!existingTg || localTime > tgTime + 3000) {
           const handle = localScan.fileHandles.get(localFile.id);
           if (handle) {
             const fileObj = await handle.getFile();
-            const res = await uploadFileToTelegramDrive(token, fileObj, parentId);
-            latestItems = res.items;
+            const init = await initResumableUploadApi({
+              fileName: fileObj.name,
+              fileSize: fileObj.size,
+              mimeType: fileObj.type || 'application/octet-stream',
+              parentId,
+              lastModified: fileObj.lastModified || 0,
+            });
+            let offset = init.uploadedBytes;
+            while (offset < fileObj.size) {
+              const nextEnd = Math.min(fileObj.size, offset + init.chunkSize);
+              const ack = await uploadChunkApi(init.uploadId, offset, fileObj.slice(offset, nextEnd));
+              offset = ack.uploadedBytes;
+            }
+            await completeResumableUploadApi(init.uploadId);
+            while (true) {
+              const status = await getResumableUploadStatusApi(init.uploadId);
+              if (status.state === 'completed') {
+                if (status.items) latestItems = status.items;
+                break;
+              }
+              if (status.state === 'error') {
+                throw new Error(status.error || 'Sync upload failed.');
+              }
+              await new Promise((r) => setTimeout(r, 600));
+            }
             pushedCount += 1;
           }
         }
       }
 
-      // Pull Telegram Drive folders & files missing locally into the Mac folder
+      // Pull Telegram Drive folders & files missing locally into Mac folder
       let pulledCount = 0;
       for (const tgItem of latestItems) {
         if (tgItem.trashed) continue;
@@ -253,7 +596,7 @@ export default function App() {
           const segs = getFolderPathSegments(latestItems, tgItem.parentId);
           const relKey = [...segs, tgItem.name].join('/').toLowerCase();
           if (!localRelPaths.has(relKey)) {
-            const blob = await fetchDriveFileBlob(token, tgItem.id, false);
+            const blob = await fetchDriveFileBlob(tgItem.id, false);
             await writeBlobToLocalFolder(localDirHandle, segs, tgItem.name, blob);
             pulledCount += 1;
           }
@@ -261,23 +604,36 @@ export default function App() {
       }
 
       setItems(latestItems);
-      notify(`Synced with “${localDirHandle.name}” (${pushedCount} uploaded, ${pulledCount} downloaded)`);
+      if (!silent || pushedCount > 0 || pulledCount > 0) {
+        notify(`Synced “${localDirHandle.name}” (${pushedCount} uploaded, ${pulledCount} downloaded)`);
+      }
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Folder sync failed.', 'error');
+      if (!silent) {
+        notify(err instanceof Error ? err.message : 'Folder sync failed.', 'error');
+      }
     } finally {
+      syncingRef.current = false;
       setSyncing(false);
     }
   }
 
+  // Continuous background auto-sync when a local Mac folder is mounted alongside Telegram Drive
+  useEffect(() => {
+    if (mode !== 'telegram' || !localDirHandle || !autoSyncEnabled) return;
+    const timer = window.setInterval(() => {
+      void handleTwoWayMacSync(true);
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [mode, localDirHandle, autoSyncEnabled]);
+
   async function handleRefreshSync() {
-    if (mode === 'local') {
-      await handleTwoWayMacSync();
+    if (mode === 'local' || localDirHandle) {
+      await handleTwoWayMacSync(false);
       return;
     }
-    if (!token) return;
     setSyncing(true);
     try {
-      const res = await syncDriveFromTelegram(token);
+      const res = await syncDriveFromTelegram();
       setItems(res.items);
       notify('Synced with Telegram Drive');
     } catch (err: unknown) {
@@ -293,24 +649,46 @@ export default function App() {
       if (!handle) throw new Error('Local file handle is unavailable.');
       return handle.getFile();
     }
-    if (!token) throw new Error('Not authenticated.');
-    return fetchDriveFileBlob(token, item.id, false);
+    return fetchDriveFileBlob(item.id, false);
   }
 
   async function handleDownloadFile(item: DriveItem) {
-    try {
-      const blob = await loadFileBlob(item);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = item.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Download failed.', 'error');
+    if (mode === 'local') {
+      try {
+        const blob = await loadFileBlob(item);
+        triggerBrowserSave(blob, item.name);
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : 'Download failed.', 'error');
+      }
+      return;
     }
+
+    // Start resumable byte-range download via TransferManager
+    const taskId = `dl-${crypto.randomUUID()}`;
+    const runtime: DownloadRuntime = {
+      item,
+      totalBytes: item.size,
+      downloadedBytes: 0,
+      chunks: [],
+      paused: false,
+      canceled: false,
+      abortController: null,
+    };
+    downloadRuntimesRef.current.set(taskId, runtime);
+    setTransfers((prev) => [
+      {
+        id: taskId,
+        direction: 'download',
+        fileName: item.name,
+        totalBytes: item.size,
+        transferredBytes: 0,
+        state: 'active',
+        speedBytesPerSec: 0,
+        itemId: item.id,
+      },
+      ...prev,
+    ]);
+    void runResumableDownload(taskId);
   }
 
   async function handleCreateFolder(name: string) {
@@ -324,8 +702,7 @@ export default function App() {
         notify(`Created folder “${name}”`);
         return;
       }
-      if (!token) return;
-      const res = await createDriveFolder(token, name, currentFolderId);
+      const res = await createDriveFolder(name, currentFolderId);
       setItems(res.items);
       if (localDirHandle) {
         const segs = [...getFolderPathSegments(res.items, currentFolderId), name];
@@ -348,8 +725,7 @@ export default function App() {
         notify(`Created “${name}”`);
         return;
       }
-      if (!token) return;
-      const res = await createDriveTextFile(token, name, content, currentFolderId);
+      const res = await createDriveTextFile(name, content, currentFolderId);
       setItems(res.items);
       setSelectedItemId(res.item.id);
       if (localDirHandle) {
@@ -366,9 +742,9 @@ export default function App() {
     const files = Array.from(fileList);
     if (files.length === 0) return;
 
-    setSyncing(true);
-    try {
-      if (mode === 'local' && localDirHandle) {
+    if (mode === 'local' && localDirHandle) {
+      setSyncing(true);
+      try {
         const segs = getFolderPathSegments(items, currentFolderId);
         for (const file of files) {
           await writeBlobToLocalFolder(localDirHandle, segs, file.name, file);
@@ -377,25 +753,42 @@ export default function App() {
         setLocalFileHandles(scan.fileHandles);
         setItems(scan.items);
         notify(`Copied ${files.length} ${files.length === 1 ? 'file' : 'files'} to “${localDirHandle.name}”`);
-        return;
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : 'Copy failed.', 'error');
+      } finally {
+        setSyncing(false);
       }
+      return;
+    }
 
-      if (!token) return;
-      let latestItems = items;
-      for (const file of files) {
-        const res = await uploadFileToTelegramDrive(token, file, currentFolderId);
-        latestItems = res.items;
-        if (localDirHandle) {
-          const segs = getFolderPathSegments(latestItems, currentFolderId);
-          await writeBlobToLocalFolder(localDirHandle, segs, file.name, file).catch(() => undefined);
-        }
-      }
-      setItems(latestItems);
-      notify(`Uploaded ${files.length} ${files.length === 1 ? 'file' : 'files'} to Telegram Drive`);
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Upload failed.', 'error');
-    } finally {
-      setSyncing(false);
+    // Queue unlimited resumable chunked uploads in TransferManager
+    const destinationFolderId = currentFolderId;
+    for (const file of files) {
+      const taskId = `up-${crypto.randomUUID()}`;
+      const runtime: UploadRuntime = {
+        file,
+        parentId: destinationFolderId,
+        chunkSize: 2 * 1024 * 1024,
+        uploadedBytes: 0,
+        paused: false,
+        canceled: false,
+        abortController: null,
+      };
+      uploadRuntimesRef.current.set(taskId, runtime);
+      setTransfers((prev) => [
+        {
+          id: taskId,
+          direction: 'upload',
+          fileName: file.name,
+          totalBytes: file.size,
+          transferredBytes: 0,
+          telegramProgress: 0,
+          state: 'active',
+          speedBytesPerSec: 0,
+        },
+        ...prev,
+      ]);
+      void runResumableUpload(taskId);
     }
   }
 
@@ -410,8 +803,7 @@ export default function App() {
       return;
     }
 
-    if (!token) return;
-    const res = await updateDriveItem(token, item.id, { content: newContent });
+    const res = await updateDriveItem(item.id, { content: newContent });
     setItems(res.items);
     if (localDirHandle) {
       const segs = getFolderPathSegments(res.items, item.parentId);
@@ -437,8 +829,7 @@ export default function App() {
         notify(`Renamed to “${newName}”`);
         return;
       }
-      if (!token) return;
-      const res = await updateDriveItem(token, item.id, { name: newName });
+      const res = await updateDriveItem(item.id, { name: newName });
       setItems(res.items);
       notify(`Renamed to “${newName}”`);
     } catch (err: unknown) {
@@ -464,8 +855,7 @@ export default function App() {
         notify(`Moved “${item.name}”`);
         return;
       }
-      if (!token) return;
-      const res = await updateDriveItem(token, item.id, { parentId: targetParentId });
+      const res = await updateDriveItem(item.id, { parentId: targetParentId });
       setItems(res.items);
       notify(`Moved “${item.name}”`);
     } catch (err: unknown) {
@@ -480,9 +870,8 @@ export default function App() {
       );
       return;
     }
-    if (!token) return;
     try {
-      const res = await updateDriveItem(token, item.id, { starred: !item.starred });
+      const res = await updateDriveItem(item.id, { starred: !item.starred });
       setItems(res.items);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Could not update star.', 'error');
@@ -501,8 +890,7 @@ export default function App() {
         notify(`Removed “${item.name}” from Mac folder`);
         return;
       }
-      if (!token) return;
-      const res = await deleteDriveItem(token, item.id, false);
+      const res = await deleteDriveItem(item.id, false);
       setItems(res.items);
       if (selectedItemId === item.id) setSelectedItemId(null);
       notify(`Moved “${item.name}” to Trash`);
@@ -512,9 +900,8 @@ export default function App() {
   }
 
   async function handleRestoreItem(item: DriveItem) {
-    if (!token) return;
     try {
-      const res = await updateDriveItem(token, item.id, { trashed: false });
+      const res = await updateDriveItem(item.id, { trashed: false });
       setItems(res.items);
       notify(`Restored “${item.name}”`);
     } catch (err: unknown) {
@@ -523,9 +910,8 @@ export default function App() {
   }
 
   async function handlePermanentDelete(item: DriveItem) {
-    if (!token) return;
     try {
-      const res = await deleteDriveItem(token, item.id, true);
+      const res = await deleteDriveItem(item.id, true);
       setItems(res.items);
       if (selectedItemId === item.id) setSelectedItemId(null);
       notify(`Permanently deleted “${item.name}”`);
@@ -535,16 +921,18 @@ export default function App() {
   }
 
   async function handleSignOut() {
-    if (token) {
-      await logoutTelegram(token);
+    if (mode === 'telegram') {
+      await logoutTelegram();
     }
     setMode('none');
-    setToken(null);
     setAccount(null);
     setMountInfo(null);
     setLocalDirHandle(null);
     setLocalFileHandles(new Map());
     setItems([]);
+    setTransfers([]);
+    uploadRuntimesRef.current.clear();
+    downloadRuntimesRef.current.clear();
     setSelectedItemId(null);
     setCurrentFolderId(null);
   }
@@ -586,6 +974,14 @@ export default function App() {
     [items, selectedItemId]
   );
 
+  if (bootingSession) {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center bg-[#F5F6F8] dark:bg-[#141518] text-[#6B7280] dark:text-[#9CA3AF] text-sm">
+        Restoring TeleMount session...
+      </div>
+    );
+  }
+
   if (mode === 'none') {
     return (
       <LoginView
@@ -593,7 +989,6 @@ export default function App() {
         darkMode={darkMode}
         onToggleTheme={() => setDarkMode((d) => !d)}
         onAuthenticated={(payload) => {
-          setToken(payload.token);
           setAccount(payload.account);
           setItems(payload.items);
           setMountInfo(payload.mountInfo);
@@ -654,7 +1049,7 @@ export default function App() {
         }}
         onOpenMacMountModal={() => setMountModalOpen(true)}
         onLinkLocalMacFolder={handleLinkLocalFolder}
-        onSyncLocalMacFolder={handleTwoWayMacSync}
+        onSyncLocalMacFolder={() => handleTwoWayMacSync(false)}
         onToggleTheme={() => setDarkMode((d) => !d)}
         onSignOut={handleSignOut}
       />
@@ -857,14 +1252,15 @@ export default function App() {
         <MacMountModal
           mountInfo={mountInfo}
           localFolderName={localDirHandle?.name ?? null}
+          autoSyncEnabled={autoSyncEnabled}
           syncingLocal={syncing}
+          onToggleAutoSync={() => setAutoSyncEnabled((v) => !v)}
           onDownloadMountScript={async () => {
-            if (!token) return;
-            await downloadMacMountScript(token);
+            await downloadMacMountScript();
             notify('Downloaded Mount-TeleMount.command');
           }}
           onLinkLocalFolder={handleLinkLocalFolder}
-          onSyncLocalFolder={handleTwoWayMacSync}
+          onSyncLocalFolder={() => handleTwoWayMacSync(false)}
           onClose={() => setMountModalOpen(false)}
         />
       )}
@@ -892,11 +1288,20 @@ export default function App() {
         />
       )}
 
-      {/* Subtle transient feedback toast */}
+      {/* Resumable Upload & Download Transfer Manager */}
+      <TransferManager
+        tasks={transfers}
+        onPause={handlePauseTransfer}
+        onResume={handleResumeTransfer}
+        onCancel={handleCancelTransfer}
+        onClearFinished={handleClearFinishedTransfers}
+      />
+
+      {/* Subtle transient feedback toast (positioned left of transfer tray when active) */}
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-5 right-5 z-50 flex items-center gap-2.5 px-4 py-2.5 rounded-lg border shadow-lg text-xs font-medium ${
+          className={`fixed bottom-4 left-4 z-50 flex items-center gap-2.5 px-4 py-2.5 rounded-lg border shadow-lg text-xs font-medium ${
             toast.kind === 'error'
               ? 'bg-[#FEF2F2] dark:bg-[#2A1718] border-[#DC2626]/30 text-[#B91C1C] dark:text-[#FCA5A5]'
               : 'bg-white dark:bg-[#1C1D21] border-[#E5E7EB] dark:border-[#2A2C32] text-[#111827] dark:text-[#F3F4F6]'

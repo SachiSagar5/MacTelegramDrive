@@ -1,6 +1,16 @@
 import crypto from 'crypto';
-import { Api, TelegramClient, sessions, client as tgClientLib } from 'telegram';
-import type { DriveIndex, DriveItem, TelegramAccountInfo, WebDavMountInfo } from '../src/types/drive.ts';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { Api, TelegramClient, sessions, client as tgClientLib, helpers } from 'telegram';
+import type {
+  DriveIndex,
+  DriveItem,
+  ResumableUploadInitResponse,
+  ResumableUploadStatusResponse,
+  TelegramAccountInfo,
+  WebDavMountInfo,
+} from '../src/types/drive.ts';
 
 const { StringSession } = sessions;
 const { CustomFile } = tgClientLib.uploads;
@@ -9,6 +19,9 @@ const DRIVE_CHANNEL_TITLE = 'TeleMount Drive';
 const INDEX_CAPTION_TAG = '#telemount-index-v1';
 const INDEX_FILENAME = 'telemount-index.json';
 const PENDING_LOGIN_TTL_MS = 10 * 60 * 1000;
+const UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks (resumable, Cloud Run friendly)
+const UPLOAD_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours resume window
+const UPLOAD_TMP_DIR = path.resolve(os.tmpdir(), 'telemount-uploads');
 
 interface PendingLogin {
   client: TelegramClient;
@@ -22,6 +35,8 @@ export interface ActiveSession {
   client: TelegramClient;
   account: TelegramAccountInfo;
   storageEntity: Api.TypeEntityLike;
+  storageChannelId: string | null;
+  chatEntities: Map<string, Api.TypeEntityLike>;
   indexMessageId: number | null;
   index: DriveIndex;
   webdavUser: string;
@@ -29,8 +44,54 @@ export interface ActiveSession {
   lastSyncedAt: string;
 }
 
+interface ResumableUploadRecord {
+  uploadId: string;
+  ownerAccountId: string;
+  fingerprint: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  parentId: string | null;
+  filePath: string;
+  uploadedBytes: number;
+  state: 'uploading' | 'syncing_telegram' | 'completed' | 'error';
+  telegramProgress: number;
+  error?: string;
+  item?: DriveItem;
+  updatedAt: number;
+}
+
 const pendingLogins = new Map<string, PendingLogin>();
 const activeSessions = new Map<string, ActiveSession>();
+const uploadRecords = new Map<string, ResumableUploadRecord>();
+
+function ensureUploadTmpDir(): void {
+  if (!fs.existsSync(UPLOAD_TMP_DIR)) {
+    fs.mkdirSync(UPLOAD_TMP_DIR, { recursive: true });
+  }
+}
+
+function resolveUploadFilePath(uploadId: string): string {
+  if (!/^[a-f0-9]{48}$/.test(uploadId)) {
+    throw new Error('Invalid upload identifier.');
+  }
+  ensureUploadTmpDir();
+  const resolved = path.resolve(UPLOAD_TMP_DIR, `${uploadId}.part`);
+  if (!resolved.startsWith(UPLOAD_TMP_DIR + path.sep)) {
+    throw new Error('Invalid upload staging path.');
+  }
+  return resolved;
+}
+
+function cleanupExpiredUploads(): void {
+  const now = Date.now();
+  for (const [id, rec] of uploadRecords.entries()) {
+    if (now - rec.updatedAt > UPLOAD_SESSION_TTL_MS && rec.state !== 'syncing_telegram') {
+      fs.promises.unlink(rec.filePath).catch(() => undefined);
+      uploadRecords.delete(id);
+    }
+  }
+}
 
 export function getTelegramEnvConfig(): { apiId: number; apiHash: string } | null {
   const rawId = process.env.TELEGRAM_API_ID?.trim();
@@ -97,6 +158,7 @@ export function guessMimeType(filename: string, fallback = 'application/octet-st
     pdf: 'application/pdf',
     mp4: 'video/mp4',
     mov: 'video/quicktime',
+    mkv: 'video/x-matroska',
     webm: 'video/webm',
     mp3: 'audio/mpeg',
     wav: 'audio/wav',
@@ -104,6 +166,8 @@ export function guessMimeType(filename: string, fallback = 'application/octet-st
     zip: 'application/zip',
     tar: 'application/x-tar',
     gz: 'application/gzip',
+    dmg: 'application/x-apple-diskimage',
+    iso: 'application/x-iso9660-image',
   };
   return map[ext] || fallback;
 }
@@ -135,7 +199,7 @@ export async function startPhoneLogin(rawPhone: string): Promise<{
   }
 
   const client = new TelegramClient(new StringSession(''), cfg.apiId, cfg.apiHash, {
-    connectionRetries: 3,
+    connectionRetries: 5,
   });
   await client.connect();
 
@@ -230,7 +294,7 @@ export async function verifyPhoneLogin(
   pendingLogins.delete(authFlowId);
 
   const me = await client.getMe();
-  const { storageEntity, storageTitle } = await resolveOrCreateStorageChannel(client);
+  const { storageEntity, storageChannelId, storageTitle } = await resolveOrCreateStorageChannel(client);
 
   const account: TelegramAccountInfo = {
     id: String(me.id),
@@ -245,11 +309,19 @@ export async function verifyPhoneLogin(
   const webdavUser = `tg_${crypto.randomBytes(6).toString('hex')}`;
   const webdavPass = crypto.randomBytes(16).toString('hex');
 
+  const chatEntities = new Map<string, Api.TypeEntityLike>();
+  chatEntities.set('me', 'me');
+  if (storageChannelId) {
+    chatEntities.set(storageChannelId, storageEntity);
+  }
+
   const session: ActiveSession = {
     token,
     client,
     account,
     storageEntity,
+    storageChannelId,
+    chatEntities,
     indexMessageId: null,
     index: {
       version: 1,
@@ -303,6 +375,7 @@ export function getWebDavMountInfo(session: ActiveSession, baseUrl: string): Web
   const parsed = new URL(url);
   const safeHost = parsed.host.replace(/[^a-zA-Z0-9.\-:]/g, '');
   const authUrl = `${parsed.protocol}//${encodeURIComponent(session.webdavUser)}:${encodeURIComponent(session.webdavPass)}@${safeHost}/webdav`;
+  const isPrivatePreviewHost = /^ais-dev-.*\.run\.app$/i.test(parsed.hostname);
   const terminalCommand = `mkdir -p "$HOME/TeleMount" && mount_webdav '${authUrl}' "$HOME/TeleMount" && open "$HOME/TeleMount"`;
   return {
     url,
@@ -310,6 +383,7 @@ export function getWebDavMountInfo(session: ActiveSession, baseUrl: string): Web
     password: session.webdavPass,
     mountPoint,
     terminalCommand,
+    isPrivatePreviewHost,
   };
 }
 
@@ -322,12 +396,13 @@ export async function logoutSession(token: string): Promise<void> {
 
 async function resolveOrCreateStorageChannel(
   client: TelegramClient
-): Promise<{ storageEntity: Api.TypeEntityLike; storageTitle: string }> {
+): Promise<{ storageEntity: Api.TypeEntityLike; storageChannelId: string | null; storageTitle: string }> {
   try {
-    const dialogs = await client.getDialogs({ limit: 80 });
+    const dialogs = await client.getDialogs({ limit: 100 });
     for (const dialog of dialogs) {
       if (dialog.title === DRIVE_CHANNEL_TITLE && dialog.entity) {
-        return { storageEntity: dialog.entity, storageTitle: DRIVE_CHANNEL_TITLE };
+        const channelId = 'id' in dialog.entity && dialog.entity.id ? String(dialog.entity.id) : null;
+        return { storageEntity: dialog.entity, storageChannelId: channelId, storageTitle: DRIVE_CHANNEL_TITLE };
       }
     }
 
@@ -340,37 +415,169 @@ async function resolveOrCreateStorageChannel(
     );
 
     if ('chats' in created && Array.isArray(created.chats) && created.chats.length > 0) {
-      return { storageEntity: created.chats[0], storageTitle: DRIVE_CHANNEL_TITLE };
+      const chat = created.chats[0];
+      const channelId = 'id' in chat && chat.id ? String(chat.id) : null;
+      return { storageEntity: chat, storageChannelId: channelId, storageTitle: DRIVE_CHANNEL_TITLE };
     }
   } catch {
     // Fall back to Saved Messages if channel creation is restricted on the account.
   }
 
-  return { storageEntity: 'me', storageTitle: 'Saved Messages' };
+  return { storageEntity: 'me', storageChannelId: 'me', storageTitle: 'Saved Messages' };
 }
 
-function extractDocumentMetadata(msg: Api.Message): { name: string; size: number; mimeType: string } | null {
-  if (!msg.media || !(msg.media instanceof Api.MessageMediaDocument)) return null;
-  const doc = msg.media.document;
-  if (!doc || !(doc instanceof Api.Document)) return null;
+function extensionFromMime(mimeType: string): string {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpg';
+  if (lower.includes('png')) return 'png';
+  if (lower.includes('webp')) return 'webp';
+  if (lower.includes('gif')) return 'gif';
+  if (lower.includes('mp4')) return 'mp4';
+  if (lower.includes('quicktime')) return 'mov';
+  if (lower.includes('webm')) return 'webm';
+  if (lower.includes('mpeg')) return 'mp3';
+  if (lower.includes('ogg')) return 'ogg';
+  if (lower.includes('pdf')) return 'pdf';
+  if (lower.includes('zip')) return 'zip';
+  return 'bin';
+}
 
-  let filename = `telegram-file-${msg.id}`;
-  for (const attr of doc.attributes) {
-    if (attr instanceof Api.DocumentAttributeFilename && attr.fileName) {
-      filename = attr.fileName;
-      break;
+function extractMediaMetadata(msg: Api.Message): { name: string; size: number; mimeType: string } | null {
+  if (!msg.media) return null;
+
+  if (msg.media instanceof Api.MessageMediaDocument) {
+    const doc = msg.media.document;
+    if (!doc || !(doc instanceof Api.Document)) return null;
+
+    let filename = '';
+    for (const attr of doc.attributes) {
+      if (attr instanceof Api.DocumentAttributeFilename && attr.fileName) {
+        filename = attr.fileName;
+        break;
+      }
     }
+
+    const mimeType = doc.mimeType || (filename ? guessMimeType(filename) : 'application/octet-stream');
+    if (!filename) {
+      const ext = extensionFromMime(mimeType);
+      filename = `telegram-file-${msg.id}.${ext}`;
+    }
+
+    return {
+      name: sanitizeItemName(filename),
+      size: Number(doc.size ?? 0),
+      mimeType,
+    };
   }
 
-  return {
-    name: sanitizeItemName(filename),
-    size: Number(doc.size ?? 0),
-    mimeType: doc.mimeType || guessMimeType(filename),
-  };
+  if (msg.media instanceof Api.MessageMediaPhoto) {
+    const photo = msg.media.photo;
+    if (!photo || !(photo instanceof Api.Photo)) return null;
+
+    let size = 0;
+    for (const s of photo.sizes) {
+      if (s instanceof Api.PhotoSize && typeof s.size === 'number') {
+        size = Math.max(size, s.size);
+      } else if (s instanceof Api.PhotoSizeProgressive && Array.isArray(s.sizes) && s.sizes.length > 0) {
+        size = Math.max(size, s.sizes[s.sizes.length - 1]);
+      }
+    }
+
+    return {
+      name: sanitizeItemName(`Photo-${msg.id}.jpg`),
+      size,
+      mimeType: 'image/jpeg',
+    };
+  }
+
+  return null;
+}
+
+function resolveChatEntity(session: ActiveSession, chatId?: string): Api.TypeEntityLike {
+  if (!chatId) return session.storageEntity;
+  if (chatId === 'me') return 'me';
+  return session.chatEntities.get(chatId) ?? session.storageEntity;
+}
+
+function resolveFolderChatContext(
+  session: ActiveSession,
+  parentId: string | null
+): { entity: Api.TypeEntityLike; chatId?: string; sourceKind: 'drive' | 'saved_messages' | 'private_channel' } {
+  let cursor = parentId;
+  const visited = new Set<string>();
+  while (cursor && !visited.has(cursor)) {
+    visited.add(cursor);
+    const folder = session.index.items.find((entry) => entry.id === cursor && entry.type === 'folder');
+    if (!folder) break;
+    if (folder.telegramChatId) {
+      return {
+        entity: resolveChatEntity(session, folder.telegramChatId),
+        chatId: folder.telegramChatId,
+        sourceKind: folder.sourceKind ?? (folder.telegramChatId === 'me' ? 'saved_messages' : 'private_channel'),
+      };
+    }
+    cursor = folder.parentId;
+  }
+  return { entity: session.storageEntity, chatId: undefined, sourceKind: 'drive' };
+}
+
+function isProtectedSourceFolderId(itemId: string): boolean {
+  return (
+    itemId === 'tg-folder:saved-messages' ||
+    itemId === 'tg-folder:private-channels' ||
+    itemId.startsWith('tg-folder:channel:')
+  );
+}
+
+async function scanChatIntoFolder(
+  session: ActiveSession,
+  entity: Api.TypeEntityLike,
+  chatId: string,
+  folderId: string,
+  sourceKind: 'saved_messages' | 'private_channel',
+  knownCompositeKeys: Set<string>,
+  limit = 150
+): Promise<boolean> {
+  let discovered = false;
+  try {
+    const msgs = await session.client.getMessages(entity, { limit });
+    for (const msg of msgs) {
+      if (msg.message && msg.message.includes(INDEX_CAPTION_TAG)) continue;
+      const key = `${chatId}:${msg.id}`;
+      if (knownCompositeKeys.has(key)) continue;
+
+      const meta = extractMediaMetadata(msg);
+      if (!meta) continue;
+
+      const msgDate = msg.date ? new Date(msg.date * 1000).toISOString() : new Date().toISOString();
+      session.index.items.push({
+        id: crypto.randomUUID(),
+        name: meta.name,
+        type: 'file',
+        parentId: folderId,
+        size: meta.size,
+        mimeType: meta.mimeType,
+        createdAt: msgDate,
+        updatedAt: msgDate,
+        starred: false,
+        trashed: false,
+        telegramMessageId: msg.id,
+        telegramChatId: chatId,
+        sourceKind,
+        revision: 1,
+        origin: 'telegram',
+      });
+      knownCompositeKeys.add(key);
+      discovered = true;
+    }
+  } catch {
+    // Gracefully skip chats with restricted history access.
+  }
+  return discovered;
 }
 
 export async function loadAndReconcileIndex(session: ActiveSession): Promise<DriveItem[]> {
-  const messages = await session.client.getMessages(session.storageEntity, { limit: 100 });
+  const messages = await session.client.getMessages(session.storageEntity, { limit: 150 });
   let latestIndexMsg: Api.Message | null = null;
 
   for (const msg of messages) {
@@ -418,6 +625,7 @@ export async function loadAndReconcileIndex(session: ActiveSession): Promise<Dri
           updatedAt: now,
           starred: false,
           trashed: false,
+          sourceKind: 'drive',
           origin: 'telegram',
         },
         {
@@ -431,25 +639,31 @@ export async function loadAndReconcileIndex(session: ActiveSession): Promise<Dri
           updatedAt: now,
           starred: false,
           trashed: false,
+          sourceKind: 'drive',
           origin: 'telegram',
         },
       ],
     };
   }
 
-  // Auto-discover any files uploaded directly into the Telegram channel from mobile/desktop
-  const knownMsgIds = new Set<number>(
-    session.index.items
-      .map((item) => item.telegramMessageId)
-      .filter((id): id is number => typeof id === 'number')
-  );
+  // Track known Telegram messages using composite chatId:messageId key
+  const knownCompositeKeys = new Set<string>();
+  for (const item of session.index.items) {
+    if (typeof item.telegramMessageId === 'number') {
+      const chatKey = item.telegramChatId || '__storage__';
+      knownCompositeKeys.add(`${chatKey}:${item.telegramMessageId}`);
+    }
+  }
 
   let discoveredNew = false;
+
+  // 1. Discover files dropped directly into the primary TeleMount Drive channel
   for (const msg of messages) {
     if (msg.message && msg.message.includes(INDEX_CAPTION_TAG)) continue;
-    if (knownMsgIds.has(msg.id)) continue;
+    const key = `__storage__:${msg.id}`;
+    if (knownCompositeKeys.has(key)) continue;
 
-    const meta = extractDocumentMetadata(msg);
+    const meta = extractMediaMetadata(msg);
     if (!meta) continue;
 
     const msgDate = msg.date ? new Date(msg.date * 1000).toISOString() : new Date().toISOString();
@@ -465,11 +679,147 @@ export async function loadAndReconcileIndex(session: ActiveSession): Promise<Dri
       starred: false,
       trashed: false,
       telegramMessageId: msg.id,
+      sourceKind: 'drive',
       revision: 1,
       origin: 'telegram',
     });
-    knownMsgIds.add(msg.id);
+    knownCompositeKeys.add(key);
     discoveredNew = true;
+  }
+
+  const now = new Date().toISOString();
+
+  // 2. Sync "Saved Messages" into its own folder structure (when not already the primary storage channel)
+  session.chatEntities.set('me', 'me');
+  if (session.storageEntity !== 'me') {
+    const savedFolderId = 'tg-folder:saved-messages';
+    let savedFolder = session.index.items.find((entry) => entry.id === savedFolderId);
+    if (!savedFolder) {
+      savedFolder = {
+        id: savedFolderId,
+        name: 'Saved Messages',
+        type: 'folder',
+        parentId: null,
+        size: 0,
+        mimeType: 'inode/directory',
+        createdAt: now,
+        updatedAt: now,
+        starred: false,
+        trashed: false,
+        telegramChatId: 'me',
+        sourceKind: 'saved_messages',
+        origin: 'telegram',
+      };
+      session.index.items.push(savedFolder);
+      discoveredNew = true;
+    } else {
+      savedFolder.trashed = false;
+      savedFolder.telegramChatId = 'me';
+      savedFolder.sourceKind = 'saved_messages';
+    }
+
+    const foundSaved = await scanChatIntoFolder(
+      session,
+      'me',
+      'me',
+      savedFolderId,
+      'saved_messages',
+      knownCompositeKeys,
+      150
+    );
+    if (foundSaved) discoveredNew = true;
+  }
+
+  // 3. Discover existing Private Channels and map each one into "Private Channels / <Channel Name>"
+  try {
+    const dialogs = await session.client.getDialogs({ limit: 150 });
+    const privateChannelDialogs = dialogs.filter((dialog) => {
+      const entity = dialog.entity;
+      if (!entity || !(entity instanceof Api.Channel)) return false;
+      const channelId = String(entity.id);
+      if (session.storageChannelId && channelId === session.storageChannelId) return false;
+      if (dialog.title === DRIVE_CHANNEL_TITLE) return false;
+      const hasPublicUsername =
+        Boolean(entity.username) || (Array.isArray(entity.usernames) && entity.usernames.length > 0);
+      return !hasPublicUsername;
+    });
+
+    if (privateChannelDialogs.length > 0) {
+      const privateRootId = 'tg-folder:private-channels';
+      let privateRoot = session.index.items.find((entry) => entry.id === privateRootId);
+      if (!privateRoot) {
+        privateRoot = {
+          id: privateRootId,
+          name: 'Private Channels',
+          type: 'folder',
+          parentId: null,
+          size: 0,
+          mimeType: 'inode/directory',
+          createdAt: now,
+          updatedAt: now,
+          starred: false,
+          trashed: false,
+          sourceKind: 'private_channel',
+          origin: 'telegram',
+        };
+        session.index.items.push(privateRoot);
+        discoveredNew = true;
+      } else {
+        privateRoot.trashed = false;
+        privateRoot.sourceKind = 'private_channel';
+      }
+
+      for (const dialog of privateChannelDialogs) {
+        const entity = dialog.entity as Api.Channel;
+        const channelId = String(entity.id);
+        session.chatEntities.set(channelId, entity);
+
+        const channelFolderId = `tg-folder:channel:${channelId}`;
+        const channelTitle = sanitizeItemName(dialog.title || `Channel ${channelId}`);
+        let channelFolder = session.index.items.find((entry) => entry.id === channelFolderId);
+
+        if (!channelFolder) {
+          channelFolder = {
+            id: channelFolderId,
+            name: channelTitle,
+            type: 'folder',
+            parentId: privateRootId,
+            size: 0,
+            mimeType: 'inode/directory',
+            createdAt: now,
+            updatedAt: now,
+            starred: false,
+            trashed: false,
+            telegramChatId: channelId,
+            sourceKind: 'private_channel',
+            origin: 'telegram',
+          };
+          session.index.items.push(channelFolder);
+          discoveredNew = true;
+        } else {
+          channelFolder.trashed = false;
+          channelFolder.telegramChatId = channelId;
+          channelFolder.sourceKind = 'private_channel';
+          if (channelFolder.name !== channelTitle) {
+            channelFolder.name = channelTitle;
+            discoveredNew = true;
+          }
+        }
+
+        const foundChannelFiles = await scanChatIntoFolder(
+          session,
+          entity,
+          channelId,
+          channelFolderId,
+          'private_channel',
+          knownCompositeKeys,
+          120
+        );
+        if (foundChannelFiles) discoveredNew = true;
+      }
+    }
+  } catch {
+    // Non-fatal if dialog listing is temporarily rate-limited.
   }
 
   if (!parsedIndex || discoveredNew) {
@@ -536,6 +886,71 @@ export async function createFolder(
   return folder;
 }
 
+async function registerUploadedTelegramMessage(
+  session: ActiveSession,
+  name: string,
+  size: number,
+  mimeType: string,
+  parentId: string | null,
+  sentMessageId: number,
+  telegramChatId: string | undefined,
+  sourceKind: 'drive' | 'saved_messages' | 'private_channel',
+  existingItemId?: string
+): Promise<DriveItem> {
+  const now = new Date().toISOString();
+  const existing = existingItemId
+    ? session.index.items.find((item) => item.id === existingItemId && item.type === 'file')
+    : session.index.items.find(
+        (item) =>
+          item.type === 'file' &&
+          !item.trashed &&
+          item.parentId === parentId &&
+          item.name.toLowerCase() === name.toLowerCase()
+      );
+
+  if (existing) {
+    const oldMsgId = existing.telegramMessageId;
+    const oldEntity = resolveChatEntity(session, existing.telegramChatId);
+    existing.name = name;
+    existing.size = size;
+    existing.mimeType = mimeType;
+    existing.updatedAt = now;
+    existing.telegramMessageId = sentMessageId;
+    existing.telegramChatId = telegramChatId;
+    existing.sourceKind = sourceKind;
+    existing.revision = (existing.revision ?? 1) + 1;
+
+    if (oldMsgId && oldMsgId !== sentMessageId) {
+      await session.client.deleteMessages(oldEntity, [oldMsgId], { revoke: true }).catch(() => undefined);
+    }
+
+    await persistIndexToTelegram(session);
+    return existing;
+  }
+
+  const newItem: DriveItem = {
+    id: crypto.randomUUID(),
+    name,
+    type: 'file',
+    parentId,
+    size,
+    mimeType,
+    createdAt: now,
+    updatedAt: now,
+    starred: false,
+    trashed: false,
+    telegramMessageId: sentMessageId,
+    telegramChatId,
+    sourceKind,
+    revision: 1,
+    origin: 'telegram',
+  };
+
+  session.index.items.push(newItem);
+  await persistIndexToTelegram(session);
+  return newItem;
+}
+
 export async function uploadFileToDrive(
   session: ActiveSession,
   rawName: string,
@@ -551,82 +966,296 @@ export async function uploadFileToDrive(
     throw new Error('Destination folder was not found.');
   }
 
-  // Telegram requires at least 1 byte for document uploads; handle empty files safely
+  const targetCtx = resolveFolderChatContext(session, parentId);
   const uploadBuffer = buffer.length > 0 ? buffer : Buffer.from(' ', 'utf8');
   const file = new CustomFile(name, uploadBuffer.length, '', uploadBuffer);
 
-  const sent = await session.client.sendFile(session.storageEntity, {
+  const sent = await session.client.sendFile(targetCtx.entity, {
     file,
     caption: `TeleMount: ${name}`,
     forceDocument: true,
+    workers: 4,
   });
 
-  const now = new Date().toISOString();
-  const existing = existingItemId
-    ? session.index.items.find((item) => item.id === existingItemId && item.type === 'file')
-    : session.index.items.find(
-        (item) =>
-          item.type === 'file' &&
-          !item.trashed &&
-          item.parentId === parentId &&
-          item.name.toLowerCase() === name.toLowerCase()
-      );
+  return registerUploadedTelegramMessage(
+    session,
+    name,
+    buffer.length,
+    resolvedMime,
+    parentId,
+    sent.id,
+    targetCtx.chatId,
+    targetCtx.sourceKind,
+    existingItemId
+  );
+}
 
-  if (existing) {
-    const oldMsgId = existing.telegramMessageId;
-    existing.name = name;
-    existing.size = buffer.length;
-    existing.mimeType = resolvedMime;
-    existing.updatedAt = now;
-    existing.telegramMessageId = sent.id;
-    existing.revision = (existing.revision ?? 1) + 1;
+export async function uploadFilePathToDrive(
+  session: ActiveSession,
+  rawName: string,
+  stagedFilePath: string,
+  fileSize: number,
+  mimeType: string,
+  parentId: string | null,
+  onProgress?: (progress: number) => void,
+  existingItemId?: string
+): Promise<DriveItem> {
+  const name = sanitizeItemName(rawName);
+  const resolvedMime = mimeType || guessMimeType(name);
 
-    if (oldMsgId && oldMsgId !== sent.id) {
-      await session.client.deleteMessages(session.storageEntity, [oldMsgId], { revoke: true }).catch(() => undefined);
-    }
-
-    await persistIndexToTelegram(session);
-    return existing;
+  if (parentId && !session.index.items.some((item) => item.id === parentId && item.type === 'folder' && !item.trashed)) {
+    throw new Error('Destination folder was not found.');
   }
 
-  const newItem: DriveItem = {
-    id: crypto.randomUUID(),
+  const targetCtx = resolveFolderChatContext(session, parentId);
+  let customFile: InstanceType<typeof CustomFile>;
+  if (fileSize === 0) {
+    const emptyBuf = Buffer.from(' ', 'utf8');
+    customFile = new CustomFile(name, emptyBuf.length, '', emptyBuf);
+  } else {
+    customFile = new CustomFile(name, fileSize, stagedFilePath);
+  }
+
+  const sent = await session.client.sendFile(targetCtx.entity, {
+    file: customFile,
+    caption: `TeleMount: ${name}`,
+    forceDocument: true,
+    workers: 4,
+    progressCallback: (progress: number) => {
+      if (onProgress) onProgress(Math.max(0, Math.min(1, progress)));
+    },
+  });
+
+  return registerUploadedTelegramMessage(
+    session,
     name,
-    type: 'file',
+    fileSize,
+    resolvedMime,
     parentId,
-    size: buffer.length,
-    mimeType: resolvedMime,
-    createdAt: now,
-    updatedAt: now,
-    starred: false,
-    trashed: false,
-    telegramMessageId: sent.id,
-    revision: 1,
-    origin: 'telegram',
+    sent.id,
+    targetCtx.chatId,
+    targetCtx.sourceKind,
+    existingItemId
+  );
+}
+
+// --- Resumable Chunked Upload Engine (Unlimited File Size, Disk-Backed) ---
+
+export async function initResumableUpload(
+  session: ActiveSession,
+  params: {
+    fileName: string;
+    fileSize: number;
+    mimeType?: string;
+    parentId: string | null;
+    lastModified?: number;
+  }
+): Promise<ResumableUploadInitResponse> {
+  cleanupExpiredUploads();
+  const fileName = sanitizeItemName(params.fileName);
+  const fileSize = Math.max(0, Math.floor(params.fileSize));
+  const mimeType = params.mimeType || guessMimeType(fileName);
+  const parentId = params.parentId || null;
+
+  if (parentId && !session.index.items.some((item) => item.id === parentId && item.type === 'folder' && !item.trashed)) {
+    throw new Error('Destination folder was not found.');
+  }
+
+  const fingerprint = `${session.account.id}:${parentId ?? 'root'}:${fileName}:${fileSize}:${params.lastModified ?? 0}`;
+
+  // Resume existing incomplete upload for this exact file if still staged on disk
+  for (const existing of uploadRecords.values()) {
+    if (
+      existing.ownerAccountId === session.account.id &&
+      existing.fingerprint === fingerprint &&
+      (existing.state === 'uploading' || existing.state === 'error' || existing.state === 'syncing_telegram')
+    ) {
+      if (existing.state === 'syncing_telegram' || fs.existsSync(existing.filePath)) {
+        if (existing.state === 'error') {
+          existing.state = 'uploading';
+          existing.error = undefined;
+        }
+        existing.updatedAt = Date.now();
+        return {
+          uploadId: existing.uploadId,
+          uploadedBytes: existing.uploadedBytes,
+          totalBytes: existing.fileSize,
+          chunkSize: UPLOAD_CHUNK_SIZE,
+          resumed: existing.uploadedBytes > 0,
+          state: existing.state,
+        };
+      }
+    }
+  }
+
+  const uploadId = crypto.randomBytes(24).toString('hex');
+  const filePath = resolveUploadFilePath(uploadId);
+  await fs.promises.writeFile(filePath, Buffer.alloc(0));
+
+  const record: ResumableUploadRecord = {
+    uploadId,
+    ownerAccountId: session.account.id,
+    fingerprint,
+    fileName,
+    fileSize,
+    mimeType,
+    parentId,
+    filePath,
+    uploadedBytes: 0,
+    state: 'uploading',
+    telegramProgress: 0,
+    updatedAt: Date.now(),
   };
 
-  session.index.items.push(newItem);
-  await persistIndexToTelegram(session);
-  return newItem;
+  uploadRecords.set(uploadId, record);
+  return {
+    uploadId,
+    uploadedBytes: 0,
+    totalBytes: fileSize,
+    chunkSize: UPLOAD_CHUNK_SIZE,
+    resumed: false,
+    state: 'uploading',
+  };
+}
+
+export async function writeResumableUploadChunk(
+  session: ActiveSession,
+  uploadId: string,
+  offset: number,
+  chunkBuffer: Buffer
+): Promise<{ uploadedBytes: number; totalBytes: number }> {
+  const record = uploadRecords.get(uploadId);
+  if (!record || record.ownerAccountId !== session.account.id) {
+    throw new Error('Upload session not found.');
+  }
+  if (record.state === 'completed' || record.state === 'syncing_telegram') {
+    return { uploadedBytes: record.uploadedBytes, totalBytes: record.fileSize };
+  }
+  if (!Number.isFinite(offset) || offset < 0 || offset > record.uploadedBytes) {
+    throw new Error(`Invalid chunk offset. Expected offset <= ${record.uploadedBytes}.`);
+  }
+  if (offset + chunkBuffer.length > record.fileSize) {
+    throw new Error('Chunk exceeds declared file size.');
+  }
+
+  const fh = await fs.promises.open(record.filePath, 'r+');
+  try {
+    await fh.write(chunkBuffer, 0, chunkBuffer.length, offset);
+  } finally {
+    await fh.close();
+  }
+
+  record.uploadedBytes = Math.max(record.uploadedBytes, offset + chunkBuffer.length);
+  record.state = 'uploading';
+  record.error = undefined;
+  record.updatedAt = Date.now();
+  return { uploadedBytes: record.uploadedBytes, totalBytes: record.fileSize };
+}
+
+export function startResumableUploadFinalize(
+  session: ActiveSession,
+  uploadId: string
+): ResumableUploadStatusResponse {
+  const record = uploadRecords.get(uploadId);
+  if (!record || record.ownerAccountId !== session.account.id) {
+    throw new Error('Upload session not found.');
+  }
+  if (record.uploadedBytes < record.fileSize) {
+    throw new Error(`Upload is incomplete (${record.uploadedBytes}/${record.fileSize} bytes).`);
+  }
+
+  if (record.state === 'uploading' || record.state === 'error') {
+    record.state = 'syncing_telegram';
+    record.error = undefined;
+    record.telegramProgress = 0;
+    record.updatedAt = Date.now();
+
+    // Stream staged file from disk into Telegram MTProto asynchronously so large multi-GB files never hit HTTP timeouts
+    uploadFilePathToDrive(
+      session,
+      record.fileName,
+      record.filePath,
+      record.fileSize,
+      record.mimeType,
+      record.parentId,
+      (progress) => {
+        record.telegramProgress = progress;
+        record.updatedAt = Date.now();
+      }
+    )
+      .then((item) => {
+        record.item = item;
+        record.telegramProgress = 1;
+        record.state = 'completed';
+        record.updatedAt = Date.now();
+        fs.promises.unlink(record.filePath).catch(() => undefined);
+      })
+      .catch((err: unknown) => {
+        record.state = 'error';
+        record.error = err instanceof Error ? err.message : 'Telegram upload failed.';
+        record.updatedAt = Date.now();
+      });
+  }
+
+  return getResumableUploadStatus(session, uploadId);
+}
+
+export function getResumableUploadStatus(
+  session: ActiveSession,
+  uploadId: string
+): ResumableUploadStatusResponse {
+  const record = uploadRecords.get(uploadId);
+  if (!record || record.ownerAccountId !== session.account.id) {
+    throw new Error('Upload session not found.');
+  }
+  return {
+    uploadId: record.uploadId,
+    fileName: record.fileName,
+    uploadedBytes: record.uploadedBytes,
+    totalBytes: record.fileSize,
+    state: record.state,
+    telegramProgress: record.telegramProgress,
+    error: record.error,
+    item: record.item,
+    items: record.state === 'completed' ? session.index.items : undefined,
+    lastSyncedAt: record.state === 'completed' ? session.lastSyncedAt : undefined,
+  };
+}
+
+export async function cancelResumableUpload(session: ActiveSession, uploadId: string): Promise<void> {
+  const record = uploadRecords.get(uploadId);
+  if (!record || record.ownerAccountId !== session.account.id) return;
+  uploadRecords.delete(uploadId);
+  await fs.promises.unlink(record.filePath).catch(() => undefined);
+}
+
+// --- Full & Byte-Range Resumable Download Engine ---
+
+async function fetchTelegramFileMessage(
+  session: ActiveSession,
+  itemId: string
+): Promise<{ item: DriveItem; msg: Api.Message }> {
+  const item = session.index.items.find((entry) => entry.id === itemId && entry.type === 'file');
+  if (!item || !item.telegramMessageId) {
+    throw new Error('File not found in Telegram Drive.');
+  }
+
+  const entity = resolveChatEntity(session, item.telegramChatId);
+  const messages = await session.client.getMessages(entity, {
+    ids: [item.telegramMessageId],
+  });
+  const msg = messages[0];
+  if (!msg || !msg.media) {
+    throw new Error('Underlying Telegram message is no longer available.');
+  }
+  return { item, msg };
 }
 
 export async function downloadFileFromDrive(
   session: ActiveSession,
   itemId: string
 ): Promise<{ item: DriveItem; buffer: Buffer }> {
-  const item = session.index.items.find((entry) => entry.id === itemId && entry.type === 'file');
-  if (!item || !item.telegramMessageId) {
-    throw new Error('File not found in Telegram Drive.');
-  }
-
-  const messages = await session.client.getMessages(session.storageEntity, {
-    ids: [item.telegramMessageId],
-  });
-  const msg = messages[0];
-  if (!msg) {
-    throw new Error('Underlying Telegram message is no longer available.');
-  }
-
+  const { item, msg } = await fetchTelegramFileMessage(session, itemId);
   const data = await session.client.downloadMedia(msg, {});
   if (!data) {
     throw new Error('Could not download file payload from Telegram.');
@@ -637,6 +1266,102 @@ export async function downloadFileFromDrive(
     return { item, buffer: Buffer.alloc(0) };
   }
   return { item, buffer };
+}
+
+export async function downloadFileRangeFromDrive(
+  session: ActiveSession,
+  itemId: string,
+  requestedStart: number,
+  requestedEnd?: number
+): Promise<{
+  item: DriveItem;
+  buffer: Buffer;
+  start: number;
+  end: number;
+  totalSize: number;
+}> {
+  const { item, msg } = await fetchTelegramFileMessage(session, itemId);
+
+  // Compressed Telegram photos are fetched cleanly via downloadMedia and sliced for range compatibility
+  if (msg.media instanceof Api.MessageMediaPhoto) {
+    const data = await session.client.downloadMedia(msg, {});
+    const full = Buffer.isBuffer(data) ? data : Buffer.from(data || '');
+    const totalSize = full.length;
+    if (totalSize === 0) {
+      return { item, buffer: Buffer.alloc(0), start: 0, end: 0, totalSize: 0 };
+    }
+    const start = Math.max(0, Math.min(requestedStart, totalSize - 1));
+    const end =
+      typeof requestedEnd === 'number' && Number.isFinite(requestedEnd)
+        ? Math.max(start, Math.min(requestedEnd, totalSize - 1))
+        : totalSize - 1;
+    const slice = full.subarray(start, end + 1);
+    return { item, buffer: slice, start, end, totalSize };
+  }
+
+  let totalSize = item.size;
+  if (msg.media instanceof Api.MessageMediaDocument && msg.media.document instanceof Api.Document) {
+    const docSize = Number(msg.media.document.size ?? 0);
+    if (docSize > 0 && item.size > 0) {
+      totalSize = docSize;
+    }
+  }
+
+  if (totalSize === 0) {
+    return { item, buffer: Buffer.alloc(0), start: 0, end: 0, totalSize: 0 };
+  }
+
+  const start = Math.max(0, Math.min(requestedStart, totalSize - 1));
+  const maxChunkBytes = 4 * 1024 * 1024; // Cap single range response at 4 MB for fast resume & streaming
+  const defaultEnd = Math.min(totalSize - 1, start + maxChunkBytes - 1);
+  const end =
+    typeof requestedEnd === 'number' && Number.isFinite(requestedEnd)
+      ? Math.max(start, Math.min(requestedEnd, totalSize - 1, start + maxChunkBytes - 1))
+      : defaultEnd;
+
+  const neededBytes = end - start + 1;
+  // Align Telegram MTProto offset down to 4 KB boundary
+  const alignedOffset = Math.floor(start / 4096) * 4096;
+  const skipPrefix = start - alignedOffset;
+
+  const chunks: Buffer[] = [];
+  let collected = 0;
+  let skipped = 0;
+
+  const iter = session.client.iterDownload({
+    file: msg.media,
+    offset: helpers.returnBigInt(alignedOffset),
+    requestSize: 512 * 1024,
+  });
+
+  for await (const rawChunk of iter) {
+    let chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+    if (skipped < skipPrefix) {
+      const toSkip = Math.min(chunk.length, skipPrefix - skipped);
+      chunk = chunk.subarray(toSkip);
+      skipped += toSkip;
+    }
+    if (chunk.length === 0) continue;
+
+    const remaining = neededBytes - collected;
+    if (chunk.length > remaining) {
+      chunks.push(chunk.subarray(0, remaining));
+      collected += remaining;
+      break;
+    }
+    chunks.push(chunk);
+    collected += chunk.length;
+    if (collected >= neededBytes) break;
+  }
+
+  const buffer = Buffer.concat(chunks);
+  return {
+    item,
+    buffer,
+    start,
+    end: start + Math.max(0, buffer.length - 1),
+    totalSize,
+  };
 }
 
 function isDescendant(items: DriveItem[], ancestorId: string, candidateId: string | null): boolean {
@@ -694,6 +1419,9 @@ export async function updateItemMetadata(
   }
 
   if (typeof updates.trashed === 'boolean') {
+    if (updates.trashed && isProtectedSourceFolderId(item.id)) {
+      throw new Error('Synced Telegram source folders (Saved Messages and Private Channels) cannot be moved to Trash.');
+    }
     item.trashed = updates.trashed;
   }
 
@@ -706,6 +1434,9 @@ export async function permanentlyDeleteItem(session: ActiveSession, itemId: stri
   const target = session.index.items.find((entry) => entry.id === itemId);
   if (!target) {
     throw new Error('Item not found.');
+  }
+  if (isProtectedSourceFolderId(target.id)) {
+    throw new Error('Synced Telegram source folders cannot be permanently deleted.');
   }
 
   const toDelete = new Set<string>([itemId]);
@@ -722,15 +1453,19 @@ export async function permanentlyDeleteItem(session: ActiveSession, itemId: stri
     }
   }
 
-  const msgIdsToDelete: number[] = [];
+  const msgIdsByChat = new Map<string, number[]>();
   for (const item of session.index.items) {
     if (toDelete.has(item.id) && typeof item.telegramMessageId === 'number') {
-      msgIdsToDelete.push(item.telegramMessageId);
+      const key = item.telegramChatId || '__storage__';
+      const list = msgIdsByChat.get(key) ?? [];
+      list.push(item.telegramMessageId);
+      msgIdsByChat.set(key, list);
     }
   }
 
-  if (msgIdsToDelete.length > 0) {
-    await session.client.deleteMessages(session.storageEntity, msgIdsToDelete, { revoke: true }).catch(() => undefined);
+  for (const [chatKey, ids] of msgIdsByChat.entries()) {
+    const entity = chatKey === '__storage__' ? session.storageEntity : resolveChatEntity(session, chatKey);
+    await session.client.deleteMessages(entity, ids, { revoke: true }).catch(() => undefined);
   }
 
   session.index.items = session.index.items.filter((item) => !toDelete.has(item.id));

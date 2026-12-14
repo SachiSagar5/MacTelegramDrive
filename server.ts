@@ -1,35 +1,48 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
 import multer from 'multer';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   type ActiveSession,
+  cancelResumableUpload,
   createFolder,
   downloadFileFromDrive,
+  downloadFileRangeFromDrive,
+  getResumableUploadStatus,
   getSessionByToken,
   getWebDavMountInfo,
   guessMimeType,
+  initResumableUpload,
   isTelegramConfigured,
   loadAndReconcileIndex,
   logoutSession,
   permanentlyDeleteItem,
   sanitizeItemName,
   startPhoneLogin,
+  startResumableUploadFinalize,
   updateItemMetadata,
+  uploadFilePathToDrive,
   uploadFileToDrive,
   verifyPhoneLogin,
+  writeResumableUploadChunk,
 } from './server/telegramDrive.ts';
 import { createWebDavRouter } from './server/webdav.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const SESSION_COOKIE_NAME = 'telemount_sid';
+const MULTER_TMP_DIR = path.resolve(os.tmpdir(), 'telemount-multipart');
+if (!fs.existsSync(MULTER_TMP_DIR)) {
+  fs.mkdirSync(MULTER_TMP_DIR, { recursive: true });
+}
+
+// Disk-backed multer without artificial 50 MB cap for direct multipart uploads
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: 50 * 1024 * 1024, // 50 MB per upload
-  },
+  dest: MULTER_TMP_DIR,
 });
 
 function getBaseUrl(req: Request): string {
@@ -42,12 +55,80 @@ function getBaseUrl(req: Request): string {
   return `${proto}://${host}`;
 }
 
-function requireAuth(req: Request, res: Response, next: NextFunction): void {
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim();
+  return req.secure || forwardedProto === 'https';
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  const result: Record<string, string> = {};
+  if (!header) return result;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    result[key] = decodeURIComponent(val);
+  }
+  return result;
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const baseAttrs = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/; Max-Age=2592000`;
+  const cookieHeader = isHttpsRequest(req)
+    ? `${baseAttrs}; Secure; SameSite=None; Partitioned`
+    : `${baseAttrs}; SameSite=Lax`;
+  res.setHeader('Set-Cookie', cookieHeader);
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const baseAttrs = `${SESSION_COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0`;
+  const cookieHeader = isHttpsRequest(req)
+    ? `${baseAttrs}; Secure; SameSite=None; Partitioned`
+    : `${baseAttrs}; SameSite=Lax`;
+  res.setHeader('Set-Cookie', cookieHeader);
+}
+
+function extractSessionFromRequest(req: Request): { session: ActiveSession | null; viaCookie: boolean } {
   const auth = req.headers.authorization;
-  const token = auth && auth.startsWith('Bearer ') ? auth.slice(7).trim() : undefined;
-  const session = getSessionByToken(token);
+  if (auth && auth.startsWith('Bearer ')) {
+    const bearerToken = auth.slice(7).trim();
+    const session = getSessionByToken(bearerToken);
+    if (session) return { session, viaCookie: false };
+  }
+  const cookies = parseCookies(req);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    const session = getSessionByToken(cookieToken);
+    if (session) return { session, viaCookie: true };
+  }
+  return { session: null, viaCookie: false };
+}
+
+function verifyCsrfForCookieMutation(req: Request): boolean {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) return true;
+  if (req.headers['x-requested-with'] === 'XMLHttpRequest') return true;
+  const origin = req.headers.origin;
+  const expectedHost = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.headers.host;
+  if (typeof origin === 'string' && expectedHost) {
+    try {
+      return new URL(origin).host === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const { session, viaCookie } = extractSessionFromRequest(req);
   if (!session) {
     res.status(401).json({ error: 'Not authenticated. Please sign in with your Telegram phone number.' });
+    return;
+  }
+  if (viaCookie && !verifyCsrfForCookieMutation(req)) {
+    res.status(403).json({ error: 'Invalid request origin.' });
     return;
   }
   (req as Request & { driveSession: ActiveSession }).driveSession = session;
@@ -61,14 +142,50 @@ async function startServer() {
   // WebDAV server for native macOS Finder mounting (/webdav)
   app.use('/webdav', createWebDavRouter());
 
+  // Binary chunk endpoint for resumable uploads (must be registered before JSON parser)
+  app.put(
+    '/api/drive/uploads/:uploadId/chunk',
+    requireAuth,
+    express.raw({ type: 'application/octet-stream', limit: '8mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const session = (req as Request & { driveSession: ActiveSession }).driveSession;
+        const uploadId = String(req.params.uploadId);
+        const offset = Number.parseInt(String(req.query.offset ?? '0'), 10);
+        const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const result = await writeResumableUploadChunk(session, uploadId, offset, body);
+        res.json(result);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Failed to write upload chunk.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
+
   // JSON parsing for API routes
-  app.use('/api', express.json({ limit: '15mb' }));
+  app.use('/api', express.json({ limit: '25mb' }));
 
   // Auth configuration check (exposes no secrets)
   app.get('/api/auth/config', (req: Request, res: Response) => {
     res.json({
       telegramConfigured: isTelegramConfigured(),
       appUrl: getBaseUrl(req),
+    });
+  });
+
+  // Restore active session across browser page refreshes via HttpOnly cookie
+  app.get('/api/auth/session', (req: Request, res: Response) => {
+    const { session } = extractSessionFromRequest(req);
+    if (!session) {
+      res.json({ authenticated: false });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      account: session.account,
+      items: session.index.items,
+      lastSyncedAt: session.lastSyncedAt,
+      mountInfo: getWebDavMountInfo(session, getBaseUrl(req)),
     });
   });
 
@@ -111,9 +228,11 @@ async function startServer() {
       const session = getSessionByToken(result.token);
       const mountInfo = session ? getWebDavMountInfo(session, getBaseUrl(req)) : null;
 
+      // Persist session securely across page refreshes using an HttpOnly cookie
+      setSessionCookie(req, res, result.token);
+
       res.json({
         requiresPassword: false,
-        token: result.token,
         account: result.account,
         items: result.items,
         lastSyncedAt: result.lastSyncedAt,
@@ -128,6 +247,7 @@ async function startServer() {
   app.post('/api/auth/logout', requireAuth, async (req: Request, res: Response) => {
     const session = (req as Request & { driveSession: ActiveSession }).driveSession;
     await logoutSession(session.token);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -171,7 +291,7 @@ async function startServer() {
     }
   });
 
-  // Create or update text/code file directly
+  // Create text/code file directly
   app.post('/api/drive/file/create', requireAuth, async (req: Request, res: Response) => {
     try {
       const session = (req as Request & { driveSession: ActiveSession }).driveSession;
@@ -192,21 +312,73 @@ async function startServer() {
     }
   });
 
-  // Multipart binary file upload
-  app.post('/api/drive/upload', requireAuth, upload.single('file'), async (req: Request, res: Response) => {
+  // Resumable chunked upload endpoints (no file size limit)
+  app.post('/api/drive/uploads/init', requireAuth, async (req: Request, res: Response) => {
     try {
       const session = (req as Request & { driveSession: ActiveSession }).driveSession;
-      const uploadedFile = req.file;
+      const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : '';
+      const fileSize = typeof req.body?.fileSize === 'number' ? req.body.fileSize : -1;
+      const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : undefined;
+      const parentId = typeof req.body?.parentId === 'string' && req.body.parentId.length > 0 ? req.body.parentId : null;
+      const lastModified = typeof req.body?.lastModified === 'number' ? req.body.lastModified : undefined;
+
+      if (!fileName.trim() || fileSize < 0) {
+        res.status(400).json({ error: 'Valid fileName and fileSize are required.' });
+        return;
+      }
+
+      const init = await initResumableUpload(session, { fileName, fileSize, mimeType, parentId, lastModified });
+      res.status(201).json(init);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to initialize upload.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.get('/api/drive/uploads/:uploadId/status', requireAuth, (req: Request, res: Response) => {
+    try {
+      const session = (req as Request & { driveSession: ActiveSession }).driveSession;
+      const status = getResumableUploadStatus(session, String(req.params.uploadId));
+      res.json(status);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Upload not found.';
+      res.status(404).json({ error: msg });
+    }
+  });
+
+  app.post('/api/drive/uploads/:uploadId/complete', requireAuth, (req: Request, res: Response) => {
+    try {
+      const session = (req as Request & { driveSession: ActiveSession }).driveSession;
+      const status = startResumableUploadFinalize(session, String(req.params.uploadId));
+      res.status(202).json(status);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to finalize upload.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/drive/uploads/:uploadId', requireAuth, async (req: Request, res: Response) => {
+    const session = (req as Request & { driveSession: ActiveSession }).driveSession;
+    await cancelResumableUpload(session, String(req.params.uploadId));
+    res.json({ ok: true });
+  });
+
+  // Direct multipart upload (disk-backed, no 50 MB restriction)
+  app.post('/api/drive/upload', requireAuth, upload.single('file'), async (req: Request, res: Response) => {
+    const uploadedFile = req.file;
+    try {
+      const session = (req as Request & { driveSession: ActiveSession }).driveSession;
       if (!uploadedFile) {
         res.status(400).json({ error: 'No file provided.' });
         return;
       }
       const parentId =
         typeof req.body?.parentId === 'string' && req.body.parentId.length > 0 ? req.body.parentId : null;
-      const item = await uploadFileToDrive(
+      const item = await uploadFilePathToDrive(
         session,
         uploadedFile.originalname,
-        uploadedFile.buffer,
+        uploadedFile.path,
+        uploadedFile.size,
         uploadedFile.mimetype || guessMimeType(uploadedFile.originalname),
         parentId
       );
@@ -214,6 +386,10 @@ async function startServer() {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'File upload failed.';
       res.status(400).json({ error: msg });
+    } finally {
+      if (uploadedFile?.path) {
+        await fs.promises.unlink(uploadedFile.path).catch(() => undefined);
+      }
     }
   });
 
@@ -272,22 +448,53 @@ async function startServer() {
     }
   });
 
-  // Download or preview raw file bytes
+  // Download or preview raw file bytes with RFC 7233 HTTP Range support for resumable downloads
   app.get('/api/drive/file/:id/content', requireAuth, async (req: Request, res: Response) => {
     try {
       const session = (req as Request & { driveSession: ActiveSession }).driveSession;
       const itemId = String(req.params.id);
-      const { item, buffer } = await downloadFileFromDrive(session, itemId);
-      const safeFilename = sanitizeItemName(item.name).replace(/"/g, '');
       const isDownload = req.query.download === '1';
+      const rangeHeader = req.headers.range;
 
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+
+      if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+        const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
+        if (match) {
+          const start = Number.parseInt(match[1], 10);
+          const end = match[2] ? Number.parseInt(match[2], 10) : undefined;
+          const part = await downloadFileRangeFromDrive(session, itemId, start, end);
+          const safeFilename = sanitizeItemName(part.item.name).replace(/"/g, '');
+          res.setHeader(
+            'Content-Type',
+            isDownload ? 'application/octet-stream' : part.item.mimeType || 'application/octet-stream'
+          );
+          res.setHeader(
+            'Content-Disposition',
+            `${isDownload ? 'attachment' : 'inline'}; filename="${safeFilename}"`
+          );
+          if (part.totalSize === 0) {
+            res.setHeader('Content-Length', '0');
+            res.status(200).send(Buffer.alloc(0));
+            return;
+          }
+          res.setHeader('Content-Range', `bytes ${part.start}-${part.end}/${part.totalSize}`);
+          res.setHeader('Content-Length', String(part.buffer.length));
+          res.status(206).send(part.buffer);
+          return;
+        }
+      }
+
+      const { item, buffer } = await downloadFileFromDrive(session, itemId);
+      const safeFilename = sanitizeItemName(item.name).replace(/"/g, '');
       res.setHeader('Content-Type', isDownload ? 'application/octet-stream' : item.mimeType || 'application/octet-stream');
       res.setHeader(
         'Content-Disposition',
         `${isDownload ? 'attachment' : 'inline'}; filename="${safeFilename}"`
       );
+      res.setHeader('Content-Length', String(buffer.length));
       res.send(buffer);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to download file.';
@@ -295,7 +502,7 @@ async function startServer() {
     }
   });
 
-  // Downloadable macOS Finder .command mount script
+  // Downloadable macOS Finder .command mount script with connectivity diagnostics & Finder mount fallback
   app.get('/api/mac/mount-script', requireAuth, (req: Request, res: Response) => {
     const session = (req as Request & { driveSession: ActiveSession }).driveSession;
     const mountInfo = getWebDavMountInfo(session, getBaseUrl(req));
@@ -305,18 +512,43 @@ async function startServer() {
       return;
     }
     const safeHost = parsed.host.replace(/[^a-zA-Z0-9.\-:]/g, '');
+    const baseWebDavUrl = `${parsed.protocol}//${safeHost}/webdav`;
     const authUrl = `${parsed.protocol}//${encodeURIComponent(mountInfo.username)}:${encodeURIComponent(mountInfo.password)}@${safeHost}/webdav`;
 
     const script = `#!/bin/bash
-set -e
+set -u
 MOUNT_POINT="$HOME/TeleMount"
-echo "Mounting TeleMount Telegram Drive into macOS Finder..."
-mkdir -p "$MOUNT_POINT"
-if ! mount | grep -q "on $MOUNT_POINT "; then
-  mount_webdav '${authUrl}' "$MOUNT_POINT"
+WEBDAV_URL='${baseWebDavUrl}'
+AUTH_URL='${authUrl}'
+
+echo "Checking TeleMount WebDAV endpoint..."
+HTTP_CODE=$(curl -sS -o /dev/null -w "%{http_code}" -X OPTIONS "$WEBDAV_URL" || echo "000")
+
+if [ "$HTTP_CODE" = "302" ] || [ "$HTTP_CODE" = "403" ]; then
+  echo ""
+  echo "ERROR: Server returned HTTP $HTTP_CODE (AI Studio private preview proxy)."
+  echo "macOS Finder WebDAV cannot pass through private ais-dev preview URLs."
+  echo "Use one of these two options:"
+  echo "  1) In TeleMount, open 'Mount in Finder' -> 'Local Mac Folder Sync' to live-sync ~/TeleMount directly."
+  echo "  2) Publish the app to get a public URL and run mount_webdav against the published URL."
+  exit 1
 fi
-echo "Mounted at $MOUNT_POINT"
-open "$MOUNT_POINT"
+
+mkdir -p "$MOUNT_POINT"
+if mount | grep -q "on $MOUNT_POINT "; then
+  echo "TeleMount is already mounted at $MOUNT_POINT"
+  open "$MOUNT_POINT"
+  exit 0
+fi
+
+echo "Mounting TeleMount Telegram Drive at $MOUNT_POINT..."
+if mount_webdav "$AUTH_URL" "$MOUNT_POINT"; then
+  echo "Mounted successfully at $MOUNT_POINT"
+  open "$MOUNT_POINT"
+else
+  echo "mount_webdav returned an error. Trying macOS Finder mount volume..."
+  osascript -e "mount volume \\"$AUTH_URL\\""
+fi
 `;
 
     res.setHeader('Content-Type', 'application/x-sh; charset=utf-8');

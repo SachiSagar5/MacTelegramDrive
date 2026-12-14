@@ -60,7 +60,9 @@ export function Sidebar({
   onSignOut,
 }: SidebarProps) {
   const [newMenuOpen, setNewMenuOpen] = useState(false);
-  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(
+    () => new Set(['tg-folder:private-channels'])
+  );
 
   const activeItems = items.filter((item) => !item.trashed);
   const rootFolders = activeItems

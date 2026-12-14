@@ -1,4 +1,7 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import type { Request, Response } from 'express';
 import express from 'express';
 import type { DriveItem } from '../src/types/drive.ts';
@@ -6,12 +9,15 @@ import {
   type ActiveSession,
   createFolder,
   downloadFileFromDrive,
+  downloadFileRangeFromDrive,
   getSessionByWebDavCredentials,
   guessMimeType,
   sanitizeItemName,
   updateItemMetadata,
-  uploadFileToDrive,
+  uploadFilePathToDrive,
 } from './telegramDrive.ts';
+
+const WEBDAV_TMP_DIR = path.resolve(os.tmpdir(), 'telemount-webdav');
 
 function escapeXml(value: string): string {
   return value
@@ -93,10 +99,11 @@ function resolvePathToItem(
 
 function buildPropResponse(href: string, item: DriveItem | null): string {
   const isCollection = !item || item.type === 'folder';
+  const createdIso = new Date(item ? item.createdAt : Date.now()).toISOString();
   const lastModified = new Date(item ? item.updatedAt : Date.now()).toUTCString();
   const displayName = escapeXml(item ? item.name : 'TeleMount');
   const contentType = isCollection ? 'httpd/unix-directory' : escapeXml(item.mimeType || 'application/octet-stream');
-  const contentLength = isCollection ? '' : `<D:getcontentlength>${item.size}</D:getcontentlength>`;
+  const contentLength = isCollection ? '0' : String(item.size);
   const etag = escapeXml(`"${item ? `${item.id}-${item.revision ?? 1}` : 'root'}"`);
 
   return `  <D:response>
@@ -105,34 +112,56 @@ function buildPropResponse(href: string, item: DriveItem | null): string {
       <D:prop>
         <D:displayname>${displayName}</D:displayname>
         <D:resourcetype>${isCollection ? '<D:collection/>' : ''}</D:resourcetype>
+        <D:creationdate>${escapeXml(createdIso)}</D:creationdate>
         <D:getlastmodified>${escapeXml(lastModified)}</D:getlastmodified>
         <D:getcontenttype>${contentType}</D:getcontenttype>
-        ${contentLength}
+        <D:getcontentlength>${contentLength}</D:getcontentlength>
         <D:getetag>${etag}</D:getetag>
+        <D:supportedlock>
+          <D:lockentry>
+            <D:lockscope><D:exclusive/></D:lockscope>
+            <D:locktype><D:write/></D:locktype>
+          </D:lockentry>
+        </D:supportedlock>
+        <D:lockdiscovery/>
       </D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
   </D:response>`;
 }
 
-async function readRawBody(req: Request, maxBytes = 50 * 1024 * 1024): Promise<Buffer> {
-  if (Buffer.isBuffer(req.body)) {
-    return req.body;
+async function streamRequestToTempFile(req: Request): Promise<{ filePath: string; size: number }> {
+  if (!fs.existsSync(WEBDAV_TMP_DIR)) {
+    fs.mkdirSync(WEBDAV_TMP_DIR, { recursive: true });
   }
+  const fileName = `${crypto.randomBytes(24).toString('hex')}.put`;
+  const filePath = path.resolve(WEBDAV_TMP_DIR, fileName);
+  if (!filePath.startsWith(WEBDAV_TMP_DIR + path.sep)) {
+    throw new Error('Invalid WebDAV temporary path.');
+  }
+
+  if (Buffer.isBuffer(req.body)) {
+    await fs.promises.writeFile(filePath, req.body);
+    return { filePath, size: req.body.length };
+  }
+
   return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
+    const out = fs.createWriteStream(filePath);
+    let size = 0;
     req.on('data', (chunk: Buffer) => {
-      total += chunk.length;
-      if (total > maxBytes) {
-        reject(new Error('File exceeds 50 MB WebDAV upload limit.'));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
+      size += chunk.length;
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.pipe(out);
+    out.on('finish', () => resolve({ filePath, size }));
+    out.on('error', (err) => {
+      fs.promises.unlink(filePath).catch(() => undefined);
+      reject(err);
+    });
+    req.on('error', (err) => {
+      out.destroy();
+      fs.promises.unlink(filePath).catch(() => undefined);
+      reject(err);
+    });
   });
 }
 
@@ -143,7 +172,7 @@ export function createWebDavRouter(): express.Router {
     if (req.method === 'OPTIONS') {
       res.setHeader('DAV', '1, 2');
       res.setHeader('MS-Author-Via', 'DAV');
-      res.setHeader('Allow', 'OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, MOVE, LOCK, UNLOCK');
+      res.setHeader('Allow', 'OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, PROPPATCH, MOVE, LOCK, UNLOCK');
       res.status(200).end();
       return;
     }
@@ -196,22 +225,71 @@ ${responses.join('\n')}
         return;
       }
 
-      if (method === 'GET' || method === 'HEAD') {
+      if (method === 'PROPPATCH') {
+        // Required for macOS Finder webdavfs read-write mounts
+        const href = encodeHrefPath(segments);
+        const xml = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>${escapeXml(href)}</D:href>
+    <D:propstat>
+      <D:prop/>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>`;
+        res.status(207).setHeader('Content-Type', 'application/xml; charset=utf-8').send(xml);
+        return;
+      }
+
+      if (method === 'HEAD') {
+        if (segments.length === 0 || (item && item.type === 'folder')) {
+          res.setHeader('Content-Type', 'httpd/unix-directory');
+          res.status(200).end();
+          return;
+        }
+        if (!item) {
+          res.status(404).end();
+          return;
+        }
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Type', item.mimeType || 'application/octet-stream');
+        res.setHeader('Content-Length', String(item.size));
+        res.setHeader('Last-Modified', new Date(item.updatedAt).toUTCString());
+        res.status(200).end();
+        return;
+      }
+
+      if (method === 'GET') {
         if (!item || item.type !== 'file') {
           res.status(404).send('Not Found');
           return;
         }
-        const { buffer } = await downloadFileFromDrive(session, item.id);
-        res.setHeader('Content-Type', item.mimeType || 'application/octet-stream');
-        res.setHeader('Content-Length', String(buffer.length));
+
+        res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
         res.setHeader('Last-Modified', new Date(item.updatedAt).toUTCString());
-        if (method === 'HEAD') {
-          res.status(200).end();
-        } else {
-          res.status(200).send(buffer);
+
+        const rangeHeader = req.headers.range;
+        if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+          const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
+          if (match) {
+            const start = Number.parseInt(match[1], 10);
+            const end = match[2] ? Number.parseInt(match[2], 10) : undefined;
+            const part = await downloadFileRangeFromDrive(session, item.id, start, end);
+            res.setHeader('Content-Type', item.mimeType || 'application/octet-stream');
+            res.setHeader('Content-Range', `bytes ${part.start}-${part.end}/${part.totalSize}`);
+            res.setHeader('Content-Length', String(part.buffer.length));
+            res.status(206).send(part.buffer);
+            return;
+          }
         }
+
+        const { buffer } = await downloadFileFromDrive(session, item.id);
+        res.setHeader('Content-Type', item.mimeType || 'application/octet-stream');
+        res.setHeader('Content-Length', String(buffer.length));
+        res.status(200).send(buffer);
         return;
       }
 
@@ -234,23 +312,28 @@ ${responses.join('\n')}
           res.status(409).send('Parent folder does not exist');
           return;
         }
-        // Ignore macOS AppleDouble metadata sidecar files (._*) silently for clean Telegram channels
         if (leafName.startsWith('._') || leafName === '.DS_Store') {
           res.status(201).end();
           return;
         }
-        const buffer = await readRawBody(req);
-        const mimeType =
-          (typeof req.headers['content-type'] === 'string' && req.headers['content-type']) ||
-          guessMimeType(leafName);
-        await uploadFileToDrive(
-          session,
-          sanitizeItemName(leafName),
-          buffer,
-          mimeType,
-          parent ? parent.id : null,
-          item?.type === 'file' ? item.id : undefined
-        );
+        const { filePath, size } = await streamRequestToTempFile(req);
+        try {
+          const mimeType =
+            (typeof req.headers['content-type'] === 'string' && req.headers['content-type']) ||
+            guessMimeType(leafName);
+          await uploadFilePathToDrive(
+            session,
+            sanitizeItemName(leafName),
+            filePath,
+            size,
+            mimeType,
+            parent ? parent.id : null,
+            undefined,
+            item?.type === 'file' ? item.id : undefined
+          );
+        } finally {
+          await fs.promises.unlink(filePath).catch(() => undefined);
+        }
         res.status(item ? 204 : 201).end();
         return;
       }

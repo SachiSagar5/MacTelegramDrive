@@ -1,6 +1,8 @@
 import type {
   AuthConfigResponse,
   DriveItem,
+  ResumableUploadInitResponse,
+  ResumableUploadStatusResponse,
   TelegramAccountInfo,
   WebDavMountInfo,
 } from '../types/drive';
@@ -14,16 +16,33 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
   return data as T;
 }
 
-function authHeaders(token: string, extra: Record<string, string> = {}): Record<string, string> {
+function apiHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return {
-    Authorization: `Bearer ${token}`,
+    'X-Requested-With': 'XMLHttpRequest',
     ...extra,
   };
 }
 
 export async function fetchAuthConfig(): Promise<AuthConfigResponse> {
-  const res = await fetch('/api/auth/config');
+  const res = await fetch('/api/auth/config', { credentials: 'include' });
   return parseJsonResponse<AuthConfigResponse>(res);
+}
+
+export async function restoreActiveSession(): Promise<
+  | { authenticated: false }
+  | {
+      authenticated: true;
+      account: TelegramAccountInfo;
+      items: DriveItem[];
+      lastSyncedAt: string;
+      mountInfo: WebDavMountInfo;
+    }
+> {
+  const res = await fetch('/api/auth/session', {
+    credentials: 'include',
+    headers: apiHeaders(),
+  });
+  return parseJsonResponse(res);
 }
 
 export async function sendTelegramCode(phone: string): Promise<{
@@ -33,7 +52,8 @@ export async function sendTelegramCode(phone: string): Promise<{
 }> {
   const res = await fetch('/api/auth/send-code', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ phone }),
   });
   return parseJsonResponse(res);
@@ -47,7 +67,6 @@ export async function verifyTelegramCode(
   | { requiresPassword: true }
   | {
       requiresPassword: false;
-      token: string;
       account: TelegramAccountInfo;
       items: DriveItem[];
       lastSyncedAt: string;
@@ -56,71 +75,126 @@ export async function verifyTelegramCode(
 > {
   const res = await fetch('/api/auth/verify-code', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ authFlowId, code, password }),
   });
   return parseJsonResponse(res);
 }
 
-export async function logoutTelegram(token: string): Promise<void> {
+export async function logoutTelegram(): Promise<void> {
   await fetch('/api/auth/logout', {
     method: 'POST',
-    headers: authHeaders(token),
+    credentials: 'include',
+    headers: apiHeaders(),
   }).catch(() => undefined);
 }
 
-export async function fetchDriveTree(token: string): Promise<{
-  account: TelegramAccountInfo;
-  items: DriveItem[];
-  lastSyncedAt: string;
-  mountInfo: WebDavMountInfo;
-}> {
-  const res = await fetch('/api/drive/tree', {
-    headers: authHeaders(token),
-  });
-  return parseJsonResponse(res);
-}
-
-export async function syncDriveFromTelegram(token: string): Promise<{
+export async function syncDriveFromTelegram(): Promise<{
   items: DriveItem[];
   lastSyncedAt: string;
 }> {
   const res = await fetch('/api/drive/sync', {
     method: 'POST',
-    headers: authHeaders(token),
+    credentials: 'include',
+    headers: apiHeaders(),
   });
   return parseJsonResponse(res);
 }
 
 export async function createDriveFolder(
-  token: string,
   name: string,
   parentId: string | null
 ): Promise<{ item: DriveItem; items: DriveItem[]; lastSyncedAt: string }> {
   const res = await fetch('/api/drive/folder', {
     method: 'POST',
-    headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ name, parentId }),
   });
   return parseJsonResponse(res);
 }
 
 export async function createDriveTextFile(
-  token: string,
   name: string,
   content: string,
   parentId: string | null
 ): Promise<{ item: DriveItem; items: DriveItem[]; lastSyncedAt: string }> {
   const res = await fetch('/api/drive/file/create', {
     method: 'POST',
-    headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ name, content, parentId }),
   });
   return parseJsonResponse(res);
 }
 
+// --- Resumable Chunked Upload API (No size restriction) ---
+
+export async function initResumableUploadApi(params: {
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  parentId: string | null;
+  lastModified: number;
+}): Promise<ResumableUploadInitResponse> {
+  const res = await fetch('/api/drive/uploads/init', {
+    method: 'POST',
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(params),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function uploadChunkApi(
+  uploadId: string,
+  offset: number,
+  chunk: Blob,
+  signal?: AbortSignal
+): Promise<{ uploadedBytes: number; totalBytes: number }> {
+  const res = await fetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/octet-stream' }),
+    body: chunk,
+    signal,
+  });
+  return parseJsonResponse(res);
+}
+
+export async function completeResumableUploadApi(
+  uploadId: string
+): Promise<ResumableUploadStatusResponse> {
+  const res = await fetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}/complete`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: apiHeaders(),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function getResumableUploadStatusApi(
+  uploadId: string,
+  signal?: AbortSignal
+): Promise<ResumableUploadStatusResponse> {
+  const res = await fetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}/status`, {
+    credentials: 'include',
+    headers: apiHeaders(),
+    signal,
+  });
+  return parseJsonResponse(res);
+}
+
+export async function cancelResumableUploadApi(uploadId: string): Promise<void> {
+  await fetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: apiHeaders(),
+  }).catch(() => undefined);
+}
+
 export async function uploadFileToTelegramDrive(
-  token: string,
   file: File,
   parentId: string | null
 ): Promise<{ item: DriveItem; items: DriveItem[]; lastSyncedAt: string }> {
@@ -131,14 +205,14 @@ export async function uploadFileToTelegramDrive(
   }
   const res = await fetch('/api/drive/upload', {
     method: 'POST',
-    headers: authHeaders(token),
+    credentials: 'include',
+    headers: apiHeaders(),
     body: form,
   });
   return parseJsonResponse(res);
 }
 
 export async function updateDriveItem(
-  token: string,
   itemId: string,
   payload: {
     name?: string;
@@ -150,14 +224,14 @@ export async function updateDriveItem(
 ): Promise<{ item: DriveItem; items: DriveItem[]; lastSyncedAt: string }> {
   const res = await fetch(`/api/drive/item/${encodeURIComponent(itemId)}`, {
     method: 'PUT',
-    headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
   return parseJsonResponse(res);
 }
 
 export async function deleteDriveItem(
-  token: string,
   itemId: string,
   permanent = false
 ): Promise<{ items: DriveItem[]; lastSyncedAt: string }> {
@@ -165,21 +239,19 @@ export async function deleteDriveItem(
     `/api/drive/item/${encodeURIComponent(itemId)}${permanent ? '?permanent=true' : ''}`,
     {
       method: 'DELETE',
-      headers: authHeaders(token),
+      credentials: 'include',
+      headers: apiHeaders(),
     }
   );
   return parseJsonResponse(res);
 }
 
-export async function fetchDriveFileBlob(
-  token: string,
-  itemId: string,
-  download = false
-): Promise<Blob> {
+export async function fetchDriveFileBlob(itemId: string, download = false): Promise<Blob> {
   const res = await fetch(
     `/api/drive/file/${encodeURIComponent(itemId)}/content${download ? '?download=1' : ''}`,
     {
-      headers: authHeaders(token),
+      credentials: 'include',
+      headers: apiHeaders(),
     }
   );
   if (!res.ok) {
@@ -189,9 +261,51 @@ export async function fetchDriveFileBlob(
   return res.blob();
 }
 
-export async function downloadMacMountScript(token: string): Promise<void> {
+export async function fetchDriveFileRangeChunk(
+  itemId: string,
+  start: number,
+  end: number,
+  signal?: AbortSignal
+): Promise<{ data: Uint8Array; start: number; end: number; totalSize: number }> {
+  const res = await fetch(`/api/drive/file/${encodeURIComponent(itemId)}/content?download=1`, {
+    credentials: 'include',
+    headers: apiHeaders({ Range: `bytes=${start}-${end}` }),
+    signal,
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === 'string' ? err.error : `Download failed (${res.status})`);
+  }
+
+  const arrayBuffer = await res.arrayBuffer();
+  const data = new Uint8Array(arrayBuffer);
+
+  const contentRange = res.headers.get('Content-Range');
+  if (contentRange) {
+    const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange.trim());
+    if (match) {
+      return {
+        data,
+        start: Number.parseInt(match[1], 10),
+        end: Number.parseInt(match[2], 10),
+        totalSize: Number.parseInt(match[3], 10),
+      };
+    }
+  }
+
+  return {
+    data,
+    start,
+    end: start + Math.max(0, data.length - 1),
+    totalSize: data.length,
+  };
+}
+
+export async function downloadMacMountScript(): Promise<void> {
   const res = await fetch('/api/mac/mount-script', {
-    headers: authHeaders(token),
+    credentials: 'include',
+    headers: apiHeaders(),
   });
   if (!res.ok) {
     throw new Error('Could not generate macOS mount script.');

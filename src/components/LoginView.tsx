@@ -21,7 +21,6 @@ interface LoginViewProps {
   darkMode: boolean;
   onToggleTheme: () => void;
   onAuthenticated: (payload: {
-    token: string;
     account: TelegramAccountInfo;
     items: DriveItem[];
     lastSyncedAt: string;
@@ -79,7 +78,6 @@ export function LoginView({
         return;
       }
       onAuthenticated({
-        token: res.token,
         account: res.account,
         items: res.items,
         lastSyncedAt: res.lastSyncedAt,
