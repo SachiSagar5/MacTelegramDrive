@@ -27,6 +27,7 @@ import {
   createDriveFolder,
   createDriveTextFile,
   deleteDriveItem,
+  downloadLocalMacDriveScript,
   downloadMacMountScript,
   fetchAuthConfig,
   fetchDriveFileBlob,
@@ -1255,6 +1256,10 @@ export default function App() {
           autoSyncEnabled={autoSyncEnabled}
           syncingLocal={syncing}
           onToggleAutoSync={() => setAutoSyncEnabled((v) => !v)}
+          onDownloadLocalMacDrive={async () => {
+            await downloadLocalMacDriveScript();
+            notify('Downloaded TeleMount-Mac-Drive.command');
+          }}
           onDownloadMountScript={async () => {
             await downloadMacMountScript();
             notify('Downloaded Mount-TeleMount.command');

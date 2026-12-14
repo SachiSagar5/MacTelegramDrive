@@ -6,6 +6,7 @@ import {
   Download,
   FolderSync,
   HardDrive,
+  Laptop,
   RefreshCw,
   Terminal,
   X,
@@ -19,11 +20,15 @@ interface MacMountModalProps {
   autoSyncEnabled: boolean;
   syncingLocal: boolean;
   onToggleAutoSync: () => void;
+  onDownloadLocalMacDrive: () => Promise<void>;
   onDownloadMountScript: () => Promise<void>;
   onLinkLocalFolder: () => Promise<void>;
   onSyncLocalFolder: () => Promise<void>;
   onClose: () => void;
 }
+
+const NATIVE_LAUNCH_CMD =
+  'chmod +x ~/Downloads/TeleMount-Mac-Drive.command && ~/Downloads/TeleMount-Mac-Drive.command';
 
 export function MacMountModal({
   mountInfo,
@@ -31,17 +36,17 @@ export function MacMountModal({
   autoSyncEnabled,
   syncingLocal,
   onToggleAutoSync,
+  onDownloadLocalMacDrive,
   onDownloadMountScript,
   onLinkLocalFolder,
   onSyncLocalFolder,
   onClose,
 }: MacMountModalProps) {
-  // Default to Local Mac Folder Sync when running on a private ais-dev preview URL so it works immediately
-  const [activeTab, setActiveTab] = useState<'local' | 'finder'>(
-    mountInfo?.isPrivatePreviewHost ? 'local' : 'finder'
-  );
+  // Default to Native Mac Drive (.command) — runs locally on macOS (Tele2Drive model) with zero proxy or kext errors
+  const [activeTab, setActiveTab] = useState<'native' | 'local' | 'finder'>('native');
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [scriptBusy, setScriptBusy] = useState(false);
+  const [nativeBusy, setNativeBusy] = useState(false);
 
   const localSupported = isLocalFolderMountSupported();
 
@@ -50,6 +55,15 @@ export function MacMountModal({
       setCopiedField(key);
       setTimeout(() => setCopiedField(null), 1800);
     });
+  }
+
+  async function handleDownloadNativeDrive() {
+    setNativeBusy(true);
+    try {
+      await onDownloadLocalMacDrive();
+    } finally {
+      setNativeBusy(false);
+    }
   }
 
   async function handleDownloadScript() {
@@ -86,34 +100,109 @@ export function MacMountModal({
           <div className="inline-flex items-center p-1 rounded-lg bg-[#F3F4F6] dark:bg-[#141518] border border-[#E5E7EB] dark:border-[#2A2C32]">
             <button
               type="button"
+              onClick={() => setActiveTab('native')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                activeTab === 'native'
+                  ? 'bg-white dark:bg-[#23252B] text-[#111827] dark:text-[#F9FAFB] shadow-sm'
+                  : 'text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6]'
+              }`}
+            >
+              Native Mac Drive (Recommended)
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('local')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 activeTab === 'local'
                   ? 'bg-white dark:bg-[#23252B] text-[#111827] dark:text-[#F9FAFB] shadow-sm'
                   : 'text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6]'
               }`}
             >
-              Live Mac Folder Mount (Recommended)
+              Browser Folder Sync
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('finder')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 activeTab === 'finder'
                   ? 'bg-white dark:bg-[#23252B] text-[#111827] dark:text-[#F9FAFB] shadow-sm'
                   : 'text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6]'
               }`}
             >
-              Finder WebDAV Volume (⌘K)
+              Remote WebDAV (⌘K)
             </button>
           </div>
         </div>
 
         <div className="p-6 space-y-5">
-          {activeTab === 'local' ? (
+          {activeTab === 'native' ? (
             <div className="space-y-4">
               <p className="text-sm text-[#4B5563] dark:text-[#9CA3AF] leading-relaxed">
-                Mount any folder on your Mac (for example <span className="font-mono">~/TeleMount</span>) directly in Finder with live two-way synchronization. Files you create, edit, or drag into that Mac folder automatically sync with your Telegram Drive — with zero Terminal setup or proxy restrictions.
+                Runs directly on your Mac (just like Tele2Drive) using macOS’s built-in Finder drive engine — no macFUSE, no kernel extensions, and no preview proxy errors. Connects straight to your Telegram account and mounts{' '}
+                <span className="font-mono text-[#111827] dark:text-[#F3F4F6]">~/TeleMount</span> as a native Finder volume.
+              </p>
+
+              <div className="rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] bg-[#FAFAFB] dark:bg-[#141518] p-4 space-y-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <Laptop className="w-5 h-5 text-[#007AFF] shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-1">
+                      <p className="text-sm font-medium text-[#111827] dark:text-[#F9FAFB]">
+                        TeleMount-Mac-Drive.command
+                      </p>
+                      <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">
+                        Supports files over 2 GB with automatic multi-part Telegram splitting, Saved Messages &amp; Private Channels folders, Finder Error -36 protection, and QR or phone login saved locally in{' '}
+                        <span className="font-mono">~/.telemount-mac</span>.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDownloadNativeDrive}
+                    disabled={nativeBusy}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{nativeBusy ? 'Preparing...' : 'Download Launcher'}</span>
+                  </button>
+                </div>
+
+                <div className="pt-3 border-t border-[#E5E7EB] dark:border-[#2A2C32] space-y-2">
+                  <p className="text-xs font-medium text-[#111827] dark:text-[#F3F4F6]">
+                    Run once in macOS Terminal after downloading:
+                  </p>
+                  <div className="flex items-center gap-2 rounded-md border border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] px-3 py-2">
+                    <code className="text-[11px] font-mono text-[#111827] dark:text-[#F3F4F6] truncate flex-1">
+                      {NATIVE_LAUNCH_CMD}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => copyValue('native-cmd', NATIVE_LAUNCH_CMD)}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-[#E5E7EB] dark:border-[#2A2C32] text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F3F4F6] dark:hover:bg-[#23252B] shrink-0"
+                    >
+                      {copiedField === 'native-cmd' ? (
+                        <>
+                          <Check className="w-3 h-3 text-[#16A34A]" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                    Requires Node.js 18+ on your Mac (<span className="font-mono">brew install node</span>). Press <kbd className="font-mono">Ctrl+C</kbd> in Terminal anytime to cleanly unmount <span className="font-mono">~/TeleMount</span>.
+                  </p>
+                </div>
+              </div>
+            </div>
+          ) : activeTab === 'local' ? (
+            <div className="space-y-4">
+              <p className="text-sm text-[#4B5563] dark:text-[#9CA3AF] leading-relaxed">
+                Sync any folder on your Mac (for example <span className="font-mono">~/TeleMount</span>) directly from this browser window with two-way synchronization. Files you create, edit, or drag into that Mac folder automatically sync with your Telegram Drive.
               </p>
 
               <div className="rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] bg-[#FAFAFB] dark:bg-[#141518] p-4 space-y-4">
@@ -122,7 +211,7 @@ export function MacMountModal({
                     <FolderSync className="w-5 h-5 text-[#007AFF] shrink-0" />
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-[#111827] dark:text-[#F9FAFB] truncate">
-                        {localFolderName ? `Mounted Mac Folder: ${localFolderName}` : 'No Mac folder mounted yet'}
+                        {localFolderName ? `Synced Mac Folder: ${localFolderName}` : 'No Mac folder linked yet'}
                       </p>
                       <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF]">
                         {localFolderName
@@ -190,17 +279,17 @@ export function MacMountModal({
                 <div className="rounded-lg border border-[#F59E0B]/40 bg-[#FFFBEB] dark:bg-[#292114] p-4 text-xs text-[#92400E] dark:text-[#FCD34D] space-y-1.5">
                   <div className="flex items-center gap-2 font-semibold">
                     <AlertCircle className="w-4 h-4 shrink-0" />
-                    <span>Why Terminal mount_webdav didn’t mount on this preview URL</span>
+                    <span>Why remote mount_webdav is blocked on private preview URLs</span>
                   </div>
                   <p className="leading-relaxed">
-                    Private development URLs (<span className="font-mono">ais-dev-*.run.app</span>) require browser Google sign-in, which blocks macOS <span className="font-mono">mount_webdav</span> and Finder <kbd className="font-mono">⌘K</kbd>. Switch to the <strong>Live Mac Folder Mount</strong> tab for instant Finder syncing right now, or publish the app publicly to use Finder WebDAV directly.
+                    Private preview URLs (<span className="font-mono">ais-dev-*.run.app</span>) require browser sign-in, which blocks remote macOS <span className="font-mono">mount_webdav</span>. Use the <strong>Native Mac Drive</strong> tab to mount directly on your Mac with zero errors, or deploy publicly (e.g. Cloudflare) to mount remotely via <kbd className="font-mono">⌘K</kbd>.
                   </p>
                 </div>
               )}
 
               <p className="text-sm text-[#4B5563] dark:text-[#9CA3AF] leading-relaxed">
-                When hosted on a public URL or locally on your Mac, mount your Telegram Drive directly inside Finder at{' '}
-                <span className="font-mono text-[#111827] dark:text-[#F3F4F6]">{mountInfo.mountPoint}</span>.
+                When deployed on a public URL, mount your Telegram Drive directly inside Finder at{' '}
+                <span className="font-mono text-[#111827] dark:text-[#F3F4F6]">{mountInfo.mountPoint}</span> with macOS Finder Error -36 protection and 1 TB virtual quota.
               </p>
 
               {/* Credentials grid */}
@@ -254,12 +343,12 @@ export function MacMountModal({
                 <div className="rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] p-4 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <p className="font-semibold text-[#111827] dark:text-[#F9FAFB]">
-                      Option B — One-Click Mac Script
+                      Option B — Remote Mount Script
                     </p>
                     <Terminal className="w-3.5 h-3.5 text-[#6B7280]" />
                   </div>
                   <p className="text-[#4B5563] dark:text-[#9CA3AF] leading-relaxed">
-                    Downloads a diagnostic launcher that verifies reachability and mounts at <span className="font-mono">~/TeleMount</span>.
+                    Cleans stale mounts, verifies reachability, and mounts at <span className="font-mono">~/TeleMount</span>.
                   </p>
                   <div className="flex items-center gap-2 pt-1">
                     <button

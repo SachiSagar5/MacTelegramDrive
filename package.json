@@ -9,6 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
+    "mac:mount": "node scripts/mac-drive.mjs",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

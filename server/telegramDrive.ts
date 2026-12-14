@@ -13,6 +13,7 @@ import {
   errors as tgErrors,
 } from 'telegram';
 import type {
+  DriveFilePart,
   DriveIndex,
   DriveItem,
   ResumableUploadInitResponse,
@@ -55,6 +56,7 @@ const INDEX_FILENAME = 'telemount-index.json';
 const PENDING_LOGIN_TTL_MS = 10 * 60 * 1000;
 const PENDING_QR_TTL_MS = 5 * 60 * 1000;
 const UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks (resumable, Cloud Run friendly)
+const TELEGRAM_MAX_PART_BYTES = 1900 * 1024 * 1024; // 1.9 GiB per Telegram message (Tele2Drive-style splitting for >2 GB files)
 const UPLOAD_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours resume window
 const UPLOAD_TMP_DIR = path.resolve(os.tmpdir(), 'telemount-uploads');
 const PERSISTED_SESSIONS_FILE = path.resolve(os.tmpdir(), 'telemount-sessions.enc.json');
@@ -1308,6 +1310,31 @@ export function getSessionByWebDavCredentials(username: string, password: string
   return null;
 }
 
+export async function restoreSessionByWebDavCredentials(
+  username: string,
+  password: string
+): Promise<ActiveSession | null> {
+  const inMemory = getSessionByWebDavCredentials(username, password);
+  if (inMemory) return inMemory;
+
+  const userBuf = Buffer.from(username, 'utf8');
+  const passBuf = Buffer.from(password, 'utf8');
+  const persisted = readPersistedSessions();
+  for (const rec of Object.values(persisted)) {
+    const expectedUser = Buffer.from(rec.webdavUser || '', 'utf8');
+    const expectedPass = Buffer.from(rec.webdavPass || '', 'utf8');
+    if (
+      userBuf.length === expectedUser.length &&
+      passBuf.length === expectedPass.length &&
+      crypto.timingSafeEqual(userBuf, expectedUser) &&
+      crypto.timingSafeEqual(passBuf, expectedPass)
+    ) {
+      return await restoreSessionByToken(rec.token);
+    }
+  }
+  return null;
+}
+
 export function getWebDavMountInfo(session: ActiveSession, baseUrl: string): WebDavMountInfo {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const url = `${cleanBase}/webdav`;
@@ -1316,7 +1343,7 @@ export function getWebDavMountInfo(session: ActiveSession, baseUrl: string): Web
   const safeHost = parsed.host.replace(/[^a-zA-Z0-9.\-:]/g, '');
   const authUrl = `${parsed.protocol}//${encodeURIComponent(session.webdavUser)}:${encodeURIComponent(session.webdavPass)}@${safeHost}/webdav`;
   const isPrivatePreviewHost = /^ais-dev-.*\.run\.app$/i.test(parsed.hostname);
-  const terminalCommand = `mkdir -p "$HOME/TeleMount" && mount_webdav '${authUrl}' "$HOME/TeleMount" && open "$HOME/TeleMount"`;
+  const terminalCommand = `mkdir -p "$HOME/TeleMount" && mount_webdav -v "TeleMount" '${authUrl}' "$HOME/TeleMount" && open "$HOME/TeleMount"`;
   return {
     url,
     username: session.webdavUser,
@@ -1836,7 +1863,8 @@ async function registerUploadedTelegramMessage(
   sentMessageId: number,
   telegramChatId: string | undefined,
   sourceKind: 'drive' | 'saved_messages' | 'private_channel',
-  existingItemId?: string
+  existingItemId?: string,
+  parts?: DriveFilePart[]
 ): Promise<DriveItem> {
   const now = new Date().toISOString();
   const existing = existingItemId
@@ -1850,19 +1878,27 @@ async function registerUploadedTelegramMessage(
       );
 
   if (existing) {
-    const oldMsgId = existing.telegramMessageId;
     const oldEntity = resolveChatEntity(session, existing.telegramChatId);
+    const newMsgIds = new Set<number>([sentMessageId, ...(parts ?? []).map((p) => p.messageId)]);
+    const oldMsgIds = new Set<number>();
+    if (typeof existing.telegramMessageId === 'number') oldMsgIds.add(existing.telegramMessageId);
+    for (const part of existing.parts ?? []) {
+      oldMsgIds.add(part.messageId);
+    }
+    const staleIds = Array.from(oldMsgIds).filter((id) => !newMsgIds.has(id));
+
     existing.name = name;
     existing.size = size;
     existing.mimeType = mimeType;
     existing.updatedAt = now;
     existing.telegramMessageId = sentMessageId;
     existing.telegramChatId = telegramChatId;
+    existing.parts = parts && parts.length > 1 ? parts : undefined;
     existing.sourceKind = sourceKind;
     existing.revision = (existing.revision ?? 1) + 1;
 
-    if (oldMsgId && oldMsgId !== sentMessageId) {
-      await session.client.deleteMessages(oldEntity, [oldMsgId], { revoke: true }).catch(() => undefined);
+    if (staleIds.length > 0) {
+      await session.client.deleteMessages(oldEntity, staleIds, { revoke: true }).catch(() => undefined);
     }
 
     await persistIndexToTelegram(session);
@@ -1882,6 +1918,7 @@ async function registerUploadedTelegramMessage(
     trashed: false,
     telegramMessageId: sentMessageId,
     telegramChatId,
+    parts: parts && parts.length > 1 ? parts : undefined,
     sourceKind,
     revision: 1,
     origin: 'telegram',
@@ -1931,6 +1968,30 @@ export async function uploadFileToDrive(
   );
 }
 
+async function extractFileSliceToTemp(
+  sourcePath: string,
+  startOffset: number,
+  byteLength: number
+): Promise<string> {
+  ensureUploadTmpDir();
+  const slicePath = path.resolve(UPLOAD_TMP_DIR, `part_${crypto.randomBytes(16).toString('hex')}.bin`);
+  if (!slicePath.startsWith(UPLOAD_TMP_DIR + path.sep)) {
+    throw new Error('Invalid temporary part path.');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const readStream = fs.createReadStream(sourcePath, {
+      start: startOffset,
+      end: startOffset + byteLength - 1,
+    });
+    const writeStream = fs.createWriteStream(slicePath);
+    readStream.on('error', reject);
+    writeStream.on('error', reject);
+    writeStream.on('finish', () => resolve());
+    readStream.pipe(writeStream);
+  });
+  return slicePath;
+}
+
 export async function uploadFilePathToDrive(
   session: ActiveSession,
   rawName: string,
@@ -1949,6 +2010,55 @@ export async function uploadFilePathToDrive(
   }
 
   const targetCtx = resolveFolderChatContext(session, parentId);
+
+  // Tele2Drive-style automatic multi-part splitting for files larger than 1.9 GiB
+  if (fileSize > TELEGRAM_MAX_PART_BYTES) {
+    const totalParts = Math.ceil(fileSize / TELEGRAM_MAX_PART_BYTES);
+    const uploadedParts: DriveFilePart[] = [];
+
+    for (let idx = 0; idx < totalParts; idx++) {
+      const offset = idx * TELEGRAM_MAX_PART_BYTES;
+      const partSize = Math.min(TELEGRAM_MAX_PART_BYTES, fileSize - offset);
+      const partLabel = `${name}.part${String(idx + 1).padStart(3, '0')}`;
+      const slicePath = await extractFileSliceToTemp(stagedFilePath, offset, partSize);
+      try {
+        const customPart = new CustomFile(partLabel, partSize, slicePath);
+        const sentPart = await session.client.sendFile(targetCtx.entity, {
+          file: customPart,
+          caption: `TeleMount: ${name} (Part ${idx + 1}/${totalParts})`,
+          forceDocument: true,
+          workers: 4,
+          progressCallback: (p: number) => {
+            if (onProgress) {
+              const combined = (offset + Math.max(0, Math.min(1, p)) * partSize) / fileSize;
+              onProgress(Math.max(0, Math.min(1, combined)));
+            }
+          },
+        });
+        uploadedParts.push({
+          messageId: sentPart.id,
+          size: partSize,
+          offset,
+        });
+      } finally {
+        await fs.promises.unlink(slicePath).catch(() => undefined);
+      }
+    }
+
+    return registerUploadedTelegramMessage(
+      session,
+      name,
+      fileSize,
+      resolvedMime,
+      parentId,
+      uploadedParts[0].messageId,
+      targetCtx.chatId,
+      targetCtx.sourceKind,
+      existingItemId,
+      uploadedParts
+    );
+  }
+
   let customFile: InstanceType<typeof CustomFile>;
   if (fileSize === 0) {
     const emptyBuf = Buffer.from(' ', 'utf8');
@@ -2192,11 +2302,77 @@ async function fetchTelegramFileMessage(
   return { item, msg };
 }
 
+async function readTelegramMessageRange(
+  session: ActiveSession,
+  msg: Api.Message,
+  start: number,
+  neededBytes: number
+): Promise<Buffer> {
+  const alignedOffset = Math.floor(start / 4096) * 4096;
+  const skipPrefix = start - alignedOffset;
+
+  const chunks: Buffer[] = [];
+  let collected = 0;
+  let skipped = 0;
+
+  const iter = session.client.iterDownload({
+    file: msg.media!,
+    offset: helpers.returnBigInt(alignedOffset),
+    requestSize: 512 * 1024,
+  });
+
+  for await (const rawChunk of iter) {
+    let chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+    if (skipped < skipPrefix) {
+      const toSkip = Math.min(chunk.length, skipPrefix - skipped);
+      chunk = chunk.subarray(toSkip);
+      skipped += toSkip;
+    }
+    if (chunk.length === 0) continue;
+
+    const remaining = neededBytes - collected;
+    if (chunk.length > remaining) {
+      chunks.push(chunk.subarray(0, remaining));
+      collected += remaining;
+      break;
+    }
+    chunks.push(chunk);
+    collected += chunk.length;
+    if (collected >= neededBytes) break;
+  }
+
+  return Buffer.concat(chunks);
+}
+
 export async function downloadFileFromDrive(
   session: ActiveSession,
   itemId: string
 ): Promise<{ item: DriveItem; buffer: Buffer }> {
-  const { item, msg } = await fetchTelegramFileMessage(session, itemId);
+  const item = session.index.items.find((entry) => entry.id === itemId && entry.type === 'file');
+  if (!item) {
+    throw new Error('File not found in Telegram Drive.');
+  }
+
+  // Multi-part (>1.9 GiB) reassembly when requested without Range header
+  if (item.parts && item.parts.length > 1) {
+    const entity = resolveChatEntity(session, item.telegramChatId);
+    const buffers: Buffer[] = [];
+    for (const part of item.parts) {
+      const msgs = await session.client.getMessages(entity, { ids: [part.messageId] });
+      const partMsg = msgs[0];
+      if (!partMsg || !partMsg.media) {
+        throw new Error('One or more Telegram file parts are no longer available.');
+      }
+      const data = await session.client.downloadMedia(partMsg, {});
+      if (!data) {
+        throw new Error('Could not download Telegram file part.');
+      }
+      buffers.push(Buffer.isBuffer(data) ? data : Buffer.from(data));
+    }
+    return { item, buffer: Buffer.concat(buffers) };
+  }
+
+  const { msg } = await fetchTelegramFileMessage(session, itemId);
   const data = await session.client.downloadMedia(msg, {});
   if (!data) {
     throw new Error('Could not download file payload from Telegram.');
@@ -2221,7 +2397,58 @@ export async function downloadFileRangeFromDrive(
   end: number;
   totalSize: number;
 }> {
-  const { item, msg } = await fetchTelegramFileMessage(session, itemId);
+  const item = session.index.items.find((entry) => entry.id === itemId && entry.type === 'file');
+  if (!item) {
+    throw new Error('File not found in Telegram Drive.');
+  }
+
+  // Seamless cross-part byte-range streaming for Tele2Drive-style >1.9 GiB chunked files
+  if (item.parts && item.parts.length > 1) {
+    const totalSize = item.size;
+    if (totalSize === 0) {
+      return { item, buffer: Buffer.alloc(0), start: 0, end: 0, totalSize: 0 };
+    }
+    const start = Math.max(0, Math.min(requestedStart, totalSize - 1));
+    const maxChunkBytes = 4 * 1024 * 1024;
+    const defaultEnd = Math.min(totalSize - 1, start + maxChunkBytes - 1);
+    const end =
+      typeof requestedEnd === 'number' && Number.isFinite(requestedEnd)
+        ? Math.max(start, Math.min(requestedEnd, totalSize - 1, start + maxChunkBytes - 1))
+        : defaultEnd;
+
+    const entity = resolveChatEntity(session, item.telegramChatId);
+    const outChunks: Buffer[] = [];
+    let cursor = start;
+
+    while (cursor <= end) {
+      const part = item.parts.find((p) => cursor >= p.offset && cursor < p.offset + p.size);
+      if (!part) break;
+      const localStart = cursor - part.offset;
+      const localEnd = Math.min(part.size - 1, end - part.offset);
+      const localNeed = localEnd - localStart + 1;
+
+      const msgs = await session.client.getMessages(entity, { ids: [part.messageId] });
+      const partMsg = msgs[0];
+      if (!partMsg || !partMsg.media) {
+        throw new Error('Underlying Telegram file part is no longer available.');
+      }
+      const slice = await readTelegramMessageRange(session, partMsg, localStart, localNeed);
+      if (slice.length === 0) break;
+      outChunks.push(slice);
+      cursor += slice.length;
+    }
+
+    const buffer = Buffer.concat(outChunks);
+    return {
+      item,
+      buffer,
+      start,
+      end: start + Math.max(0, buffer.length - 1),
+      totalSize,
+    };
+  }
+
+  const { msg } = await fetchTelegramFileMessage(session, itemId);
 
   // Compressed Telegram photos are fetched cleanly via downloadMedia and sliced for range compatibility
   if (msg.media instanceof Api.MessageMediaPhoto) {
@@ -2261,41 +2488,7 @@ export async function downloadFileRangeFromDrive(
       : defaultEnd;
 
   const neededBytes = end - start + 1;
-  // Align Telegram MTProto offset down to 4 KB boundary
-  const alignedOffset = Math.floor(start / 4096) * 4096;
-  const skipPrefix = start - alignedOffset;
-
-  const chunks: Buffer[] = [];
-  let collected = 0;
-  let skipped = 0;
-
-  const iter = session.client.iterDownload({
-    file: msg.media,
-    offset: helpers.returnBigInt(alignedOffset),
-    requestSize: 512 * 1024,
-  });
-
-  for await (const rawChunk of iter) {
-    let chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-    if (skipped < skipPrefix) {
-      const toSkip = Math.min(chunk.length, skipPrefix - skipped);
-      chunk = chunk.subarray(toSkip);
-      skipped += toSkip;
-    }
-    if (chunk.length === 0) continue;
-
-    const remaining = neededBytes - collected;
-    if (chunk.length > remaining) {
-      chunks.push(chunk.subarray(0, remaining));
-      collected += remaining;
-      break;
-    }
-    chunks.push(chunk);
-    collected += chunk.length;
-    if (collected >= neededBytes) break;
-  }
-
-  const buffer = Buffer.concat(chunks);
+  const buffer = await readTelegramMessageRange(session, msg, start, neededBytes);
   return {
     item,
     buffer,
@@ -2396,10 +2589,18 @@ export async function permanentlyDeleteItem(session: ActiveSession, itemId: stri
 
   const msgIdsByChat = new Map<string, number[]>();
   for (const item of session.index.items) {
-    if (toDelete.has(item.id) && typeof item.telegramMessageId === 'number') {
-      const key = item.telegramChatId || '__storage__';
-      const list = msgIdsByChat.get(key) ?? [];
+    if (!toDelete.has(item.id)) continue;
+    const key = item.telegramChatId || '__storage__';
+    const list = msgIdsByChat.get(key) ?? [];
+    if (typeof item.telegramMessageId === 'number') {
       list.push(item.telegramMessageId);
+    }
+    for (const part of item.parts ?? []) {
+      if (!list.includes(part.messageId)) {
+        list.push(part.messageId);
+      }
+    }
+    if (list.length > 0) {
       msgIdsByChat.set(key, list);
     }
   }
@@ -2412,4 +2613,22 @@ export async function permanentlyDeleteItem(session: ActiveSession, itemId: stri
   session.index.items = session.index.items.filter((item) => !toDelete.has(item.id));
   await persistIndexToTelegram(session);
   return Array.from(toDelete);
+}
+
+export async function copyItemInDrive(
+  session: ActiveSession,
+  sourceItemId: string,
+  targetParentId: string | null,
+  rawNewName: string
+): Promise<DriveItem> {
+  const source = session.index.items.find((entry) => entry.id === sourceItemId && !entry.trashed);
+  if (!source) {
+    throw new Error('Source item not found.');
+  }
+  const newName = sanitizeItemName(rawNewName);
+  if (source.type === 'folder') {
+    return createFolder(session, newName, targetParentId);
+  }
+  const { buffer } = await downloadFileFromDrive(session, source.id);
+  return uploadFileToDrive(session, newName, buffer, source.mimeType, targetParentId);
 }

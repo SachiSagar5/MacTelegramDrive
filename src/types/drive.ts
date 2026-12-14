@@ -1,5 +1,11 @@
 export type DriveItemType = 'folder' | 'file';
 
+export interface DriveFilePart {
+  messageId: number;
+  size: number;
+  offset: number;
+}
+
 export interface DriveItem {
   id: string;
   name: string;
@@ -13,6 +19,7 @@ export interface DriveItem {
   trashed: boolean;
   telegramMessageId?: number;
   telegramChatId?: string;
+  parts?: DriveFilePart[];
   sourceKind?: 'drive' | 'saved_messages' | 'private_channel';
   revision?: number;
   origin?: 'telegram' | 'local';

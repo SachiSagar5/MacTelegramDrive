@@ -591,7 +591,7 @@ async function startServer() {
     }
   });
 
-  // Downloadable macOS Finder .command mount script with connectivity diagnostics & Finder mount fallback
+  // Downloadable macOS Finder .command mount script with stale-mount cleanup & connectivity diagnostics
   app.get('/api/mac/mount-script', requireAuth, (req: Request, res: Response) => {
     const session = (req as Request & { driveSession: ActiveSession }).driveSession;
     const mountInfo = getWebDavMountInfo(session, getBaseUrl(req));
@@ -615,23 +615,28 @@ HTTP_CODE=$(curl -sS -o /dev/null -w "%{http_code}" -X OPTIONS "$WEBDAV_URL" || 
 
 if [ "$HTTP_CODE" = "302" ] || [ "$HTTP_CODE" = "403" ]; then
   echo ""
-  echo "ERROR: Server returned HTTP $HTTP_CODE (AI Studio private preview proxy)."
+  echo "ERROR: Server returned HTTP $HTTP_CODE (private preview proxy)."
   echo "macOS Finder WebDAV cannot pass through private ais-dev preview URLs."
-  echo "Use one of these two options:"
-  echo "  1) In TeleMount, open 'Mount in Finder' -> 'Local Mac Folder Sync' to live-sync ~/TeleMount directly."
-  echo "  2) Publish the app to get a public URL and run mount_webdav against the published URL."
+  echo "Use the Native Mac Drive (.command) option in TeleMount -> Mount in Finder:"
+  echo "  It runs directly on your Mac (like Tele2Drive) and mounts ~/TeleMount with zero errors."
   exit 1
 fi
 
-mkdir -p "$MOUNT_POINT"
-if mount | grep -q "on $MOUNT_POINT "; then
-  echo "TeleMount is already mounted at $MOUNT_POINT"
-  open "$MOUNT_POINT"
-  exit 0
+if mount | grep -q " on $MOUNT_POINT "; then
+  if ls "$MOUNT_POINT" >/dev/null 2>&1; then
+    echo "TeleMount is already mounted at $MOUNT_POINT"
+    open "$MOUNT_POINT"
+    exit 0
+  else
+    echo "Cleaning up stale mount at $MOUNT_POINT..."
+    umount "$MOUNT_POINT" 2>/dev/null || diskutil unmount force "$MOUNT_POINT" 2>/dev/null || true
+  fi
 fi
 
+mkdir -p "$MOUNT_POINT"
+
 echo "Mounting TeleMount Telegram Drive at $MOUNT_POINT..."
-if mount_webdav "$AUTH_URL" "$MOUNT_POINT"; then
+if mount_webdav -v "TeleMount" "$AUTH_URL" "$MOUNT_POINT"; then
   echo "Mounted successfully at $MOUNT_POINT"
   open "$MOUNT_POINT"
 else
@@ -644,6 +649,66 @@ fi
     res.setHeader('Content-Disposition', 'attachment; filename="Mount-TeleMount.command"');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.send(script);
+  });
+
+  // Downloadable self-contained Native Mac Drive launcher (Tele2Drive architecture for macOS)
+  // Runs directly on the user's Mac on 127.0.0.1 — zero cloud proxy issues, zero kexts, zero server secrets embedded.
+  app.get('/api/mac/local-drive-script', requireAuth, (_req: Request, res: Response) => {
+    try {
+      const daemonPath = path.resolve(__dirname, 'scripts', 'mac-drive.mjs');
+      const daemonSource = fs.readFileSync(daemonPath, 'utf8');
+      const encodedDaemon = Buffer.from(daemonSource, 'utf8').toString('base64');
+
+      const launcher = `#!/bin/bash
+set -e
+APP_DIR="$HOME/.telemount-mac"
+
+echo "======================================================"
+echo "  TeleMount — Native macOS Telegram Drive Setup"
+echo "======================================================"
+
+if ! command -v node >/dev/null 2>&1; then
+  echo ""
+  echo "ERROR: Node.js 18+ is required to run TeleMount locally on your Mac."
+  echo "Install it via Homebrew:  brew install node"
+  echo "Or download from:         https://nodejs.org"
+  exit 1
+fi
+
+mkdir -p "$APP_DIR"
+chmod 700 "$APP_DIR"
+
+# Write the local TeleMount macOS drive engine
+cat << 'EOF_TELEMOUNT_B64' | (base64 -D 2>/dev/null || base64 -d) > "$APP_DIR/mac-drive.mjs"
+${encodedDaemon}
+EOF_TELEMOUNT_B64
+
+if [ ! -f "$APP_DIR/package.json" ]; then
+  cat << 'EOF_PKG' > "$APP_DIR/package.json"
+{
+  "name": "telemount-mac-drive",
+  "private": true,
+  "type": "module"
+}
+EOF_PKG
+fi
+
+if [ ! -d "$APP_DIR/node_modules/telegram" ] || [ ! -d "$APP_DIR/node_modules/qrcode" ]; then
+  echo "Installing Telegram MTProto client once in $APP_DIR..."
+  npm --prefix "$APP_DIR" install --no-audit --no-fund telegram qrcode
+fi
+
+exec node "$APP_DIR/mac-drive.mjs"
+`;
+
+      res.setHeader('Content-Type', 'application/x-sh; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="TeleMount-Mac-Drive.command"');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(launcher);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to generate Native Mac Drive launcher.';
+      res.status(500).json({ error: msg });
+    }
   });
 
   // Mount Vite dev server or production static files

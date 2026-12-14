@@ -395,3 +395,22 @@ export async function downloadMacMountScript(): Promise<void> {
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export async function downloadLocalMacDriveScript(): Promise<void> {
+  const res = await fetch('/api/mac/local-drive-script', {
+    credentials: 'include',
+    headers: apiHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error('Could not generate Native Mac Drive launcher.');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'TeleMount-Mac-Drive.command';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
