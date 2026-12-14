@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AppUpdateStatus,
   AuthConfigResponse,
   DriveItem,
   SidebarSection,
@@ -22,7 +23,9 @@ import type {
   WebDavMountInfo,
 } from './types/drive';
 import {
+  applyDesktopUpdateApi,
   cancelResumableUploadApi,
+  checkAppUpdateApi,
   completeResumableUploadApi,
   createDriveFolder,
   createDriveTextFile,
@@ -31,14 +34,17 @@ import {
   downloadMacAppZip,
   downloadMacDmgBuilderScript,
   downloadMacMountScript,
+  emptyDriveTrash,
   fetchAuthConfig,
   fetchDesktopMountStatus,
   fetchDriveFileBlob,
   fetchDriveFileRangeChunk,
+  fetchHealthProbe,
   getResumableUploadStatusApi,
   initResumableUploadApi,
   logoutTelegram,
   restoreActiveSession,
+  setDesktopUpdateSourceApi,
   syncDriveFromTelegram,
   triggerDesktopFinderMount,
   triggerDesktopFinderUnmount,
@@ -69,6 +75,7 @@ import { MediaPreviewModal } from './components/MediaPreviewModal';
 import { MacMountModal } from './components/MacMountModal';
 import { MoveModal, NewDocumentModal, NewFolderModal, RenameModal } from './components/ActionModals';
 import { TransferManager } from './components/TransferManager';
+import { UpdateBanner } from './components/UpdateBanner';
 
 interface ToastMessage {
   kind: 'info' | 'error';
@@ -181,6 +188,127 @@ export default function App() {
   const [movingItem, setMovingItem] = useState<DriveItem | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Live change detection & in-place update state (works in both Mac Desktop App & Web App)
+  const bootBuildIdRef = useRef<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [installPhase, setInstallPhase] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+
+  async function runUpdateCheck(manual = false) {
+    if (installingUpdate) return;
+    if (manual) {
+      setCheckingUpdate(true);
+      setUpdateError(null);
+    }
+    try {
+      const res = await checkAppUpdateApi();
+      setUpdateStatus(res);
+
+      if (!bootBuildIdRef.current && res.currentBuildId) {
+        bootBuildIdRef.current = res.currentBuildId;
+      }
+
+      const hasUpdate = res.desktopMode
+        ? Boolean(res.updateAvailable)
+        : Boolean(bootBuildIdRef.current && res.latestBuildId && res.latestBuildId !== bootBuildIdRef.current);
+
+      if (hasUpdate) {
+        setUpdateAvailable(true);
+        if (manual) setUpdateDismissed(false);
+      } else {
+        setUpdateAvailable(false);
+        if (manual) {
+          if (res.error) {
+            notify(res.error, 'error');
+          } else {
+            notify(`TeleMount v${res.currentVersion} (${res.currentBuildId.slice(0, 7)}) is up to date`);
+          }
+        }
+      }
+    } catch (err: unknown) {
+      if (manual) {
+        notify(err instanceof Error ? err.message : 'Unable to check for updates.', 'error');
+      }
+    } finally {
+      if (manual) setCheckingUpdate(false);
+    }
+  }
+
+  // Poll automatically on boot, every 45 seconds, and whenever the app window regains focus
+  useEffect(() => {
+    void runUpdateCheck(false);
+    const interval = window.setInterval(() => {
+      void runUpdateCheck(false);
+    }, 45000);
+    const onFocus = () => {
+      void runUpdateCheck(false);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, []);
+
+  async function handleSaveUpdateServerUrl(url: string) {
+    setUpdateError(null);
+    try {
+      await setDesktopUpdateSourceApi(url);
+      notify('Saved update server URL');
+      await runUpdateCheck(true);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to save update server URL.';
+      setUpdateError(msg);
+      notify(msg, 'error');
+    }
+  }
+
+  async function handleApplyUpdate() {
+    setUpdateError(null);
+    if (!updateStatus?.desktopMode) {
+      window.location.reload();
+      return;
+    }
+
+    const previousBuildId = updateStatus.currentBuildId;
+    setInstallingUpdate(true);
+    setInstallPhase('Downloading & installing latest TeleMount build...');
+    try {
+      const res = await applyDesktopUpdateApi();
+      const targetBuildId = res.updatedBuildId;
+      setInstallPhase('Restarting TeleMount in place (keeping your login & data)...');
+
+      // Wait briefly for the old process to exit(42), then poll /api/health until the restarted server responds
+      await new Promise((r) => setTimeout(r, 900));
+      let sawRestart = false;
+      for (let attempt = 0; attempt < 80; attempt++) {
+        try {
+          const probe = await fetchHealthProbe();
+          if (probe.ok) {
+            if (!targetBuildId || probe.buildId === targetBuildId || probe.buildId !== previousBuildId || sawRestart) {
+              window.location.reload();
+              return;
+            }
+          }
+        } catch {
+          sawRestart = true;
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      window.location.reload();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to install update.';
+      setInstallingUpdate(false);
+      setInstallPhase(null);
+      setUpdateError(msg);
+      notify(msg, 'error');
+    }
+  }
 
   // Boot: restore active Telegram session from HttpOnly cookie so page refresh never logs user out
   useEffect(() => {
@@ -930,22 +1058,52 @@ export default function App() {
   }
 
   async function handleTrashItem(item: DriveItem) {
-    try {
-      if (mode === 'local' && localDirHandle) {
+    if (mode === 'local' && localDirHandle) {
+      try {
         const segs = getFolderPathSegments(items, item.parentId);
         await removeEntryFromLocalFolder(localDirHandle, segs, item.name);
         const scan = await scanLocalMacFolder(localDirHandle);
         setLocalFileHandles(scan.fileHandles);
         setItems(scan.items);
         if (selectedItemId === item.id) setSelectedItemId(null);
+        if (previewingItem?.id === item.id) setPreviewingItem(null);
+        if (editingItem?.id === item.id) setEditingItem(null);
         notify(`Removed “${item.name}” from Mac folder`);
-        return;
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : 'Could not remove item.', 'error');
       }
+      return;
+    }
+
+    // Optimistic Trash update so UI responds instantaneously, with clean rollback on protected/error items
+    const snapshot = items;
+    const toTrashIds = new Set<string>([item.id]);
+    if (item.type === 'folder') {
+      let added = true;
+      while (added) {
+        added = false;
+        for (const candidate of snapshot) {
+          if (candidate.parentId && toTrashIds.has(candidate.parentId) && !toTrashIds.has(candidate.id)) {
+            toTrashIds.add(candidate.id);
+            added = true;
+          }
+        }
+      }
+    }
+
+    setItems((prev) =>
+      prev.map((entry) => (toTrashIds.has(entry.id) ? { ...entry, trashed: true } : entry))
+    );
+    if (selectedItemId && toTrashIds.has(selectedItemId)) setSelectedItemId(null);
+    if (previewingItem && toTrashIds.has(previewingItem.id)) setPreviewingItem(null);
+    if (editingItem && toTrashIds.has(editingItem.id)) setEditingItem(null);
+
+    try {
       const res = await deleteDriveItem(item.id, false);
       setItems(res.items);
-      if (selectedItemId === item.id) setSelectedItemId(null);
       notify(`Moved “${item.name}” to Trash`);
     } catch (err: unknown) {
+      setItems(snapshot);
       notify(err instanceof Error ? err.message : 'Could not move to Trash.', 'error');
     }
   }
@@ -968,6 +1126,18 @@ export default function App() {
       notify(`Permanently deleted “${item.name}”`);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Permanent delete failed.', 'error');
+    }
+  }
+
+  async function handleEmptyTrash() {
+    if (mode !== 'telegram') return;
+    try {
+      const res = await emptyDriveTrash();
+      setItems(res.items);
+      setSelectedItemId(null);
+      notify('Emptied Trash');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Could not empty Trash.', 'error');
     }
   }
 
@@ -1032,11 +1202,10 @@ export default function App() {
     [visibleItems]
   );
 
-  // macOS Finder-style Spacebar QuickLook shortcut for selected media files
+  // macOS Finder keyboard shortcuts: Spacebar QuickLook & Cmd+Backspace / Delete Move to Trash
   useEffect(() => {
     if (mode === 'none') return;
-    function handleSpaceQuickLook(e: KeyboardEvent) {
-      if (e.key !== ' ' || e.metaKey || e.ctrlKey || e.altKey) return;
+    function handleFinderShortcuts(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1050,13 +1219,24 @@ export default function App() {
       if (editingItem || renamingItem || movingItem || newFolderOpen || newDocOpen || mountModalOpen || previewingItem) {
         return;
       }
-      if (selectedItem && !selectedItem.trashed && isPreviewableMedia(selectedItem)) {
+      if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (selectedItem && !selectedItem.trashed && isPreviewableMedia(selectedItem)) {
+          e.preventDefault();
+          setPreviewingItem(selectedItem);
+        }
+        return;
+      }
+      if (
+        selectedItem &&
+        !selectedItem.trashed &&
+        ((e.key === 'Backspace' && (e.metaKey || e.ctrlKey)) || e.key === 'Delete')
+      ) {
         e.preventDefault();
-        setPreviewingItem(selectedItem);
+        void handleTrashItem(selectedItem);
       }
     }
-    window.addEventListener('keydown', handleSpaceQuickLook);
-    return () => window.removeEventListener('keydown', handleSpaceQuickLook);
+    window.addEventListener('keydown', handleFinderShortcuts);
+    return () => window.removeEventListener('keydown', handleFinderShortcuts);
   }, [
     mode,
     selectedItem,
@@ -1068,6 +1248,24 @@ export default function App() {
     mountModalOpen,
     previewingItem,
   ]);
+
+  const appVersionLabel = updateStatus
+    ? `v${updateStatus.currentVersion}`
+    : undefined;
+
+  const updateBannerNode = (
+    <UpdateBanner
+      status={updateStatus}
+      updateAvailable={updateAvailable}
+      installing={installingUpdate}
+      installPhase={installPhase}
+      error={updateError}
+      dismissed={updateDismissed}
+      onApplyUpdate={handleApplyUpdate}
+      onDismiss={() => setUpdateDismissed(true)}
+      onSaveServerUrl={updateStatus?.desktopMode ? handleSaveUpdateServerUrl : undefined}
+    />
+  );
 
   if (bootingSession) {
     return (
@@ -1083,6 +1281,10 @@ export default function App() {
         authConfig={authConfig}
         darkMode={darkMode}
         onToggleTheme={() => setDarkMode((d) => !d)}
+        topBanner={updateBannerNode}
+        updateAvailable={updateAvailable}
+        checkingUpdate={checkingUpdate}
+        onCheckUpdate={() => void runUpdateCheck(true)}
         onAuthenticated={(payload) => {
           setAccount(payload.account);
           setItems(payload.items);
@@ -1098,7 +1300,9 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen w-screen flex overflow-hidden bg-[#F5F6F8] dark:bg-[#141518] text-[#111827] dark:text-[#F3F4F6]">
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F5F6F8] dark:bg-[#141518] text-[#111827] dark:text-[#F3F4F6]">
+      {updateBannerNode}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
       {/* Hidden native file input */}
       <input
         ref={fileInputRef}
@@ -1123,6 +1327,10 @@ export default function App() {
         currentFolderId={currentFolderId}
         darkMode={darkMode}
         syncing={syncing}
+        appVersionLabel={appVersionLabel}
+        updateAvailable={updateAvailable}
+        checkingUpdate={checkingUpdate}
+        onCheckUpdate={() => void runUpdateCheck(true)}
         onSelectSection={(section, folderId) => {
           setActiveSection(section);
           if (section === 'drive') {
@@ -1311,6 +1519,7 @@ export default function App() {
             onTrashItem={handleTrashItem}
             onRestoreItem={handleRestoreItem}
             onPermanentDelete={handlePermanentDelete}
+            onEmptyTrash={mode === 'telegram' ? handleEmptyTrash : undefined}
             onDropFiles={handleUploadFiles}
             onNewFolder={() => setNewFolderOpen(true)}
             onNewDocument={() => setNewDocOpen(true)}
@@ -1331,10 +1540,13 @@ export default function App() {
               onMove={(item) => setMovingItem(item)}
               onToggleStar={handleToggleStar}
               onTrash={handleTrashItem}
+              onRestore={handleRestoreItem}
+              onPermanentDelete={handlePermanentDelete}
               onClose={() => setShowInspector(false)}
             />
           )}
         </div>
+      </div>
       </div>
 
       {/* Direct-Streaming In-App Media QuickLook / Player Modal */}

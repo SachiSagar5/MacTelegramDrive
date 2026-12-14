@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ArrowUpCircle,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -38,6 +39,10 @@ interface SidebarProps {
   onSyncLocalMacFolder: () => void;
   onToggleTheme: () => void;
   onSignOut: () => void;
+  appVersionLabel?: string;
+  updateAvailable?: boolean;
+  checkingUpdate?: boolean;
+  onCheckUpdate?: () => void;
 }
 
 export function Sidebar({
@@ -58,6 +63,10 @@ export function Sidebar({
   onSyncLocalMacFolder,
   onToggleTheme,
   onSignOut,
+  appVersionLabel,
+  updateAvailable,
+  checkingUpdate,
+  onCheckUpdate,
 }: SidebarProps) {
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(
@@ -342,11 +351,38 @@ export function Sidebar({
 
       {/* Real storage summary & account footer */}
       <div className="p-3.5 border-t border-[#E5E7EB] dark:border-[#2A2C32] space-y-3">
-        <div className="text-xs text-[#6B7280] dark:text-[#9CA3AF] font-mono tabular-nums">
-          <span>{totalFiles} {totalFiles === 1 ? 'file' : 'files'}</span>
-          <span className="mx-1.5" aria-hidden="true">·</span>
-          <span>{formatBytes(totalBytes)}</span>
+        <div className="flex items-center justify-between gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF] font-mono tabular-nums">
+          <span>
+            {totalFiles} {totalFiles === 1 ? 'file' : 'files'} · {formatBytes(totalBytes)}
+          </span>
         </div>
+
+        {onCheckUpdate && (
+          <button
+            type="button"
+            onClick={onCheckUpdate}
+            disabled={checkingUpdate}
+            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs transition-colors ${
+              updateAvailable
+                ? 'bg-[#007AFF]/12 text-[#007AFF] dark:bg-[#007AFF]/20 dark:text-[#60A5FA] font-medium'
+                : 'text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] hover:bg-[#EAECEF] dark:hover:bg-[#23252B]'
+            }`}
+          >
+            <span className="flex items-center gap-1.5 min-w-0 truncate">
+              <ArrowUpCircle className={`w-3.5 h-3.5 shrink-0 ${checkingUpdate ? 'animate-spin' : ''}`} />
+              <span className="truncate">
+                {checkingUpdate
+                  ? 'Checking updates...'
+                  : updateAvailable
+                    ? 'Update Available'
+                    : 'Check for Updates'}
+              </span>
+            </span>
+            {appVersionLabel && (
+              <span className="text-[10px] font-mono opacity-80 shrink-0">{appVersionLabel}</span>
+            )}
+          </button>
+        )}
 
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">

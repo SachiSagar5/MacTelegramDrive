@@ -105,3 +105,16 @@ export interface TransferTask {
 
 export type ViewMode = 'list' | 'grid' | 'columns';
 export type SidebarSection = 'drive' | 'recent' | 'starred' | 'trash';
+
+export interface AppUpdateStatus {
+  desktopMode: boolean;
+  currentVersion: string;
+  currentBuildId: string;
+  currentBuiltAt: string;
+  latestVersion: string;
+  latestBuildId: string;
+  latestBuiltAt: string;
+  updateAvailable: boolean;
+  updateServerUrl: string | null;
+  error?: string;
+}

@@ -1604,6 +1604,16 @@ export async function loadAndReconcileIndex(session: ActiveSession): Promise<Dri
     }
   }
 
+  // Check local mirror cache in case a deferred sync is newer than Telegram's last persisted index
+  const localMirror = readLocalIndexMirror(session.account.id);
+  if (localMirror) {
+    const remoteTs = parsedIndex ? Date.parse(parsedIndex.updatedAt || '') || 0 : 0;
+    const localTs = Date.parse(localMirror.updatedAt || '') || 0;
+    if (!parsedIndex || localTs > remoteTs) {
+      parsedIndex = localMirror;
+    }
+  }
+
   if (parsedIndex) {
     session.index = parsedIndex;
   } else {
@@ -1644,12 +1654,15 @@ export async function loadAndReconcileIndex(session: ActiveSession): Promise<Dri
     };
   }
 
-  // Track known Telegram messages using composite chatId:messageId key
+  // Track known Telegram messages using composite chatId:messageId key (including multi-part chunks)
   const knownCompositeKeys = new Set<string>();
   for (const item of session.index.items) {
+    const chatKey = item.telegramChatId || '__storage__';
     if (typeof item.telegramMessageId === 'number') {
-      const chatKey = item.telegramChatId || '__storage__';
       knownCompositeKeys.add(`${chatKey}:${item.telegramMessageId}`);
+    }
+    for (const part of item.parts ?? []) {
+      knownCompositeKeys.add(`${chatKey}:${part.messageId}`);
     }
   }
 
@@ -1828,8 +1841,43 @@ export async function loadAndReconcileIndex(session: ActiveSession): Promise<Dri
   return session.index.items;
 }
 
-export async function persistIndexToTelegram(session: ActiveSession): Promise<void> {
-  session.index.updatedAt = new Date().toISOString();
+const sessionPersistQueues = new Map<string, Promise<void>>();
+const deferredPersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function getLocalIndexMirrorPath(accountId: string): string {
+  const safeId = String(accountId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.resolve(DATA_STORE_DIR, `index-mirror-${safeId}.json`);
+}
+
+function writeLocalIndexMirror(accountId: string, index: DriveIndex): void {
+  try {
+    const filePath = getLocalIndexMirrorPath(accountId);
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(index, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // Non-fatal if local mirror directory is temporarily read-only.
+  }
+}
+
+function readLocalIndexMirror(accountId: string): DriveIndex | null {
+  try {
+    const filePath = getLocalIndexMirrorPath(accountId);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as DriveIndex;
+    if (raw && Array.isArray(raw.items)) {
+      return raw;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function flushIndexOnceToTelegram(session: ActiveSession): Promise<void> {
+  if (!session.client.connected) {
+    await session.client.connect().catch(() => undefined);
+  }
   const payload = Buffer.from(JSON.stringify(session.index, null, 2), 'utf8');
   const file = new CustomFile(INDEX_FILENAME, payload.length, '', payload);
 
@@ -1852,6 +1900,56 @@ export async function persistIndexToTelegram(session: ActiveSession): Promise<vo
     await session.client.deleteMessages(session.storageEntity, [previousIndexId], { revoke: true }).catch(() => undefined);
   }
   session.lastSyncedAt = new Date().toISOString();
+}
+
+function scheduleDeferredIndexSync(session: ActiveSession, delayMs = 8000): void {
+  const existing = deferredPersistTimers.get(session.token);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    deferredPersistTimers.delete(session.token);
+    if (!activeSessions.has(session.token)) return;
+    void persistIndexToTelegram(session).catch(() => undefined);
+  }, delayMs);
+  deferredPersistTimers.set(session.token, timer);
+}
+
+export async function persistIndexToTelegram(session: ActiveSession): Promise<void> {
+  session.index.updatedAt = new Date().toISOString();
+  session.lastSyncedAt = session.index.updatedAt;
+  writeLocalIndexMirror(session.account.id, session.index);
+
+  const previousTask = sessionPersistQueues.get(session.token) ?? Promise.resolve();
+  const nextTask = previousTask
+    .catch(() => undefined)
+    .then(async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await flushIndexOnceToTelegram(session);
+          return;
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (attempt === 0 && !/FLOOD_WAIT/i.test(msg)) {
+            await new Promise((r) => setTimeout(r, 600));
+            continue;
+          }
+          // Local mirror already saved the mutation safely; retry Telegram sync in background so UI operations never fail transiently
+          console.warn('[TeleMount] Deferred Telegram index sync after transient error:', msg);
+          const floodMatch = /FLOOD_WAIT_(\d+)/i.exec(msg);
+          const retryMs = floodMatch ? Math.min(Number(floodMatch[1]) * 1000 + 1000, 60000) : 8000;
+          scheduleDeferredIndexSync(session, retryMs);
+          return;
+        }
+      }
+    });
+
+  sessionPersistQueues.set(session.token, nextTask);
+  try {
+    await nextTask;
+  } finally {
+    if (sessionPersistQueues.get(session.token) === nextTask) {
+      sessionPersistQueues.delete(session.token);
+    }
+  }
 }
 
 export async function createFolder(
@@ -2819,14 +2917,48 @@ export async function updateItemMetadata(
     item.starred = updates.starred;
   }
 
+  const nowIso = new Date().toISOString();
+
   if (typeof updates.trashed === 'boolean') {
     if (updates.trashed && isProtectedSourceFolderId(item.id)) {
       throw new Error('Synced Telegram source folders (Saved Messages and Private Channels) cannot be moved to Trash.');
     }
+
     item.trashed = updates.trashed;
+
+    if (item.type === 'folder') {
+      // Cascade trash / restore across all non-protected descendant folders and files
+      const affectedIds = new Set<string>([item.id]);
+      let added = true;
+      while (added) {
+        added = false;
+        for (const candidate of session.index.items) {
+          if (candidate.parentId && affectedIds.has(candidate.parentId) && !affectedIds.has(candidate.id)) {
+            if (!isProtectedSourceFolderId(candidate.id)) {
+              affectedIds.add(candidate.id);
+              added = true;
+            }
+          }
+        }
+      }
+      for (const candidate of session.index.items) {
+        if (candidate.id !== item.id && affectedIds.has(candidate.id)) {
+          candidate.trashed = updates.trashed;
+          candidate.updatedAt = nowIso;
+        }
+      }
+    }
+
+    // When restoring an item whose parent folder is still trashed or missing, bring it back to root Drive so it is immediately visible
+    if (!updates.trashed && item.parentId) {
+      const parent = session.index.items.find((entry) => entry.id === item.parentId && entry.type === 'folder');
+      if (!parent || parent.trashed) {
+        item.parentId = null;
+      }
+    }
   }
 
-  item.updatedAt = new Date().toISOString();
+  item.updatedAt = nowIso;
   await persistIndexToTelegram(session);
   return item;
 }
@@ -2857,6 +2989,40 @@ export async function permanentlyDeleteItem(session: ActiveSession, itemId: stri
   const msgIdsByChat = new Map<string, number[]>();
   for (const item of session.index.items) {
     if (!toDelete.has(item.id)) continue;
+    const key = item.telegramChatId || '__storage__';
+    const list = msgIdsByChat.get(key) ?? [];
+    if (typeof item.telegramMessageId === 'number') {
+      list.push(item.telegramMessageId);
+    }
+    for (const part of item.parts ?? []) {
+      if (!list.includes(part.messageId)) {
+        list.push(part.messageId);
+      }
+    }
+    if (list.length > 0) {
+      msgIdsByChat.set(key, list);
+    }
+  }
+
+  for (const [chatKey, ids] of msgIdsByChat.entries()) {
+    const entity = chatKey === '__storage__' ? session.storageEntity : resolveChatEntity(session, chatKey);
+    await session.client.deleteMessages(entity, ids, { revoke: true }).catch(() => undefined);
+  }
+
+  session.index.items = session.index.items.filter((item) => !toDelete.has(item.id));
+  await persistIndexToTelegram(session);
+  return Array.from(toDelete);
+}
+
+export async function emptyTrash(session: ActiveSession): Promise<string[]> {
+  const trashedItems = session.index.items.filter((item) => item.trashed && !isProtectedSourceFolderId(item.id));
+  if (trashedItems.length === 0) {
+    return [];
+  }
+
+  const toDelete = new Set<string>(trashedItems.map((i) => i.id));
+  const msgIdsByChat = new Map<string, number[]>();
+  for (const item of trashedItems) {
     const key = item.telegramChatId || '__storage__';
     const list = msgIdsByChat.get(key) ?? [];
     if (typeof item.telegramMessageId === 'number') {

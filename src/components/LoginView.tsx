@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  ArrowUpCircle,
   Check,
   Copy,
   Disc,
@@ -48,6 +49,10 @@ interface LoginViewProps {
     mountInfo: WebDavMountInfo | null;
   }) => void;
   onOpenLocalMacFolder: () => Promise<void>;
+  topBanner?: React.ReactNode;
+  updateAvailable?: boolean;
+  checkingUpdate?: boolean;
+  onCheckUpdate?: () => void;
 }
 
 type AuthMode = 'phone' | 'qr';
@@ -59,6 +64,10 @@ export function LoginView({
   onToggleTheme,
   onAuthenticated,
   onOpenLocalMacFolder,
+  topBanner,
+  updateAvailable,
+  checkingUpdate,
+  onCheckUpdate,
 }: LoginViewProps) {
   const [authMode, setAuthMode] = useState<AuthMode>('phone');
   const [step, setStep] = useState<AuthStep>('phone');
@@ -293,6 +302,7 @@ export function LoginView({
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F5F6F8] dark:bg-[#141518] text-[#111827] dark:text-[#F3F4F6]">
+      {topBanner}
       <header className="w-full max-w-[1200px] mx-auto px-6 py-5 flex items-center justify-between gap-8">
         <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
           <TeleMountMark className="w-7 h-7" />
@@ -308,6 +318,27 @@ export function LoginView({
         </nav>
 
         <div className="flex items-center gap-2.5 shrink-0">
+          {isDesktopMode && onCheckUpdate && (
+            <button
+              type="button"
+              onClick={onCheckUpdate}
+              disabled={checkingUpdate}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                updateAvailable
+                  ? 'border-[#007AFF] bg-[#007AFF] text-white hover:bg-[#0066D6]'
+                  : 'border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F9FAFB] dark:hover:bg-[#23252B]'
+              }`}
+            >
+              <ArrowUpCircle className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+              <span>
+                {checkingUpdate
+                  ? 'Checking...'
+                  : updateAvailable
+                    ? 'Update Available'
+                    : 'Check Updates'}
+              </span>
+            </button>
+          )}
           {!isDesktopMode && (
             <button
               type="button"

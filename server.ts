@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { execFile, execFileSync } from 'child_process';
+import { execFile } from 'child_process';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import multer from 'multer';
@@ -20,6 +20,7 @@ import {
   cancelQrLogin,
   cancelResumableUpload,
   createFolder,
+  emptyTrash,
   getResumableUploadStatus,
   getSessionByToken,
   getWebDavMountInfo,
@@ -45,7 +46,13 @@ import {
   writeResumableUploadChunk,
 } from './server/telegramDrive.ts';
 import { createWebDavRouter } from './server/webdav.ts';
-import { buildMacAppZipBuffer, buildMacDmgGeneratorCommand } from './server/macPackager.ts';
+import {
+  buildMacAppZipBuffer,
+  buildMacDmgGeneratorCommand,
+  buildMacUpdateBundleZipBuffer,
+  computeBuildInfo,
+  readInstalledBuildMeta,
+} from './server/macPackager.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,19 +74,96 @@ const MAC_BIN = {
   diskutil: fs.existsSync('/usr/sbin/diskutil') ? '/usr/sbin/diskutil' : 'diskutil',
   open: fs.existsSync('/usr/bin/open') ? '/usr/bin/open' : 'open',
   osascript: fs.existsSync('/usr/bin/osascript') ? '/usr/bin/osascript' : 'osascript',
+  unzip: fs.existsSync('/usr/bin/unzip') ? '/usr/bin/unzip' : 'unzip',
+  npm: fs.existsSync('/opt/homebrew/bin/npm')
+    ? '/opt/homebrew/bin/npm'
+    : fs.existsSync('/usr/local/bin/npm')
+      ? '/usr/local/bin/npm'
+      : 'npm',
 };
 
-function getActiveDesktopMountPoint(): string | null {
+const DESKTOP_DATA_DIR = process.env.TELEMOUNT_DATA_DIR?.trim() || path.join(os.homedir(), '.telemount-mac');
+const UPDATE_SOURCE_FILE = path.resolve(DESKTOP_DATA_DIR, 'update-source.json');
+
+function execFileAsync(
+  file: string,
+  args: string[],
+  timeout = 12000
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error(stderr?.trim() || err.message));
+        return;
+      }
+      resolve({ stdout: stdout || '', stderr: stderr || '' });
+    });
+  });
+}
+
+function normalizeUpdateServerUrl(raw: string | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const isLocalHttp =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+    if (parsed.protocol !== 'https:' && !isLocalHttp) {
+      return null;
+    }
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+function getConfiguredUpdateServerUrl(): string | null {
+  if (IS_MAC_DESKTOP_MODE) {
+    try {
+      if (fs.existsSync(UPDATE_SOURCE_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(UPDATE_SOURCE_FILE, 'utf8')) as { serverUrl?: string };
+        const saved = normalizeUpdateServerUrl(parsed.serverUrl);
+        if (saved) return saved;
+      }
+    } catch {
+      // Fall back to build-meta.json
+    }
+  }
+  const envUrl = normalizeUpdateServerUrl(process.env.TELEMOUNT_UPDATE_URL);
+  if (envUrl) return envUrl;
+  const meta = readInstalledBuildMeta(__dirname);
+  const fromMeta = normalizeUpdateServerUrl(meta.updateServerUrl);
+  if (fromMeta) return fromMeta;
+  return null;
+}
+
+function getCurrentServerBuildMeta(req?: Request) {
+  if (IS_MAC_DESKTOP_MODE) {
+    const installed = readInstalledBuildMeta(__dirname);
+    return {
+      ...installed,
+      updateServerUrl: getConfiguredUpdateServerUrl() || installed.updateServerUrl,
+    };
+  }
+  return computeBuildInfo(__dirname, req ? getBaseUrl(req) : undefined);
+}
+
+// IMPORTANT: All macOS mount/unmount helpers MUST be 100% asynchronous and NEVER call
+// fs.readdirSync() on the mounted WebDAV directory from inside this Node.js process,
+// because a synchronous VFS call back into http://127.0.0.1:PORT/webdav/ deadlocks the
+// single-threaded Node event loop and freezes macOS Finder!
+async function getActiveDesktopMountPointAsync(): Promise<string | null> {
   if (!IS_MAC_DESKTOP_MODE) return null;
   try {
-    const out = execFileSync(MAC_BIN.mount, [], { encoding: 'utf8', timeout: 5000 });
-    const lines = out.split(/\r?\n/);
+    const { stdout } = await execFileAsync(MAC_BIN.mount, [], 4000);
+    const lines = stdout.split(/\r?\n/);
     for (const line of lines) {
       if (line.includes(` on ${DESKTOP_MOUNT_POINT} `)) {
         return DESKTOP_MOUNT_POINT;
       }
     }
-    // Also detect Finder / osascript WebDAV mounts under /Volumes/* pointing to this local server
     const localNeedle = `127.0.0.1:${PORT}/webdav`;
     const localhostNeedle = `localhost:${PORT}/webdav`;
     for (const line of lines) {
@@ -96,34 +180,30 @@ function getActiveDesktopMountPoint(): string | null {
   }
 }
 
-function isDesktopDriveMounted(): boolean {
-  return getActiveDesktopMountPoint() !== null;
-}
-
 function openMountInFinder(mountPoint: string): void {
   if (!IS_MAC_DESKTOP_MODE) return;
   const safePath = mountPoint.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   execFile(
     MAC_BIN.osascript,
     ['-e', 'tell application "Finder"', '-e', `open POSIX file "${safePath}"`, '-e', 'activate', '-e', 'end tell'],
-    { timeout: 8000 },
+    { timeout: 6000 },
     (err) => {
       if (err) {
-        execFile(MAC_BIN.open, [mountPoint], { timeout: 8000 }, () => undefined);
+        execFile(MAC_BIN.open, [mountPoint], { timeout: 6000 }, () => undefined);
       }
     }
   );
 }
 
-function unmountDesktopFinderDrive(): void {
+async function unmountDesktopFinderDriveAsync(): Promise<void> {
   if (!IS_MAC_DESKTOP_MODE) return;
-  const activePoint = getActiveDesktopMountPoint();
+  const activePoint = await getActiveDesktopMountPointAsync();
   if (!activePoint) return;
   try {
-    execFileSync(MAC_BIN.umount, [activePoint], { stdio: 'ignore', timeout: 8000 });
+    await execFileAsync(MAC_BIN.umount, [activePoint], 6000);
   } catch {
     try {
-      execFileSync(MAC_BIN.diskutil, ['unmount', 'force', activePoint], { stdio: 'ignore', timeout: 8000 });
+      await execFileAsync(MAC_BIN.diskutil, ['unmount', 'force', activePoint], 6000);
     } catch {
       // Ignore if already unmounted
     }
@@ -150,60 +230,34 @@ async function ensureDesktopFinderMounted(
 
   desktopMountInFlight = (async () => {
     try {
-      const existingMount = getActiveDesktopMountPoint();
+      const existingMount = await getActiveDesktopMountPointAsync();
       if (existingMount) {
-        try {
-          fs.readdirSync(existingMount);
-          if (openInFinder) openMountInFinder(existingMount);
-          return { mounted: true, mountPoint: existingMount };
-        } catch {
-          unmountDesktopFinderDrive();
-        }
+        if (openInFinder) openMountInFinder(existingMount);
+        return { mounted: true, mountPoint: existingMount };
       }
 
-      fs.mkdirSync(DESKTOP_MOUNT_POINT, { recursive: true });
+      await fs.promises.mkdir(DESKTOP_MOUNT_POINT, { recursive: true });
       const authUrl = `http://${encodeURIComponent(session.webdavUser)}:${encodeURIComponent(session.webdavPass)}@127.0.0.1:${PORT}/webdav/`;
       let mountWebdavErr = '';
 
-      // Primary: mount directly at ~/TeleMount using macOS mount_webdav
+      // Primary: mount directly at ~/TeleMount using macOS mount_webdav (non-blocking)
       try {
-        await new Promise<void>((resolve, reject) => {
-          execFile(
-            MAC_BIN.mountWebdav,
-            ['-S', '-v', 'TeleMount', authUrl, DESKTOP_MOUNT_POINT],
-            { timeout: 15000 },
-            (err, _stdout, stderr) => {
-              if (err) {
-                reject(new Error(stderr?.trim() || err.message));
-                return;
-              }
-              resolve();
-            }
-          );
-        });
+        await execFileAsync(MAC_BIN.mountWebdav, ['-S', '-v', 'TeleMount', authUrl, DESKTOP_MOUNT_POINT], 12000);
       } catch (firstErr: unknown) {
         mountWebdavErr = firstErr instanceof Error ? firstErr.message : String(firstErr);
         console.warn('[TeleMount] mount_webdav primary attempt failed, trying Finder mount volume:', mountWebdavErr);
 
-        // Fallback: native macOS Finder NetAuthAgent mount volume (works even when TCC restricts ~/TeleMount)
+        // Fallback: native macOS Finder NetAuthAgent mount volume
         const safeUrl = authUrl.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        await new Promise<void>((resolve, reject) => {
-          execFile(
-            MAC_BIN.osascript,
-            ['-e', `mount volume "${safeUrl}"`],
-            { timeout: 15000 },
-            (err, _stdout, stderr) => {
-              if (err) {
-                reject(new Error(stderr?.trim() || err.message || mountWebdavErr));
-                return;
-              }
-              resolve();
-            }
-          );
-        });
+        try {
+          await execFileAsync(MAC_BIN.osascript, ['-e', `mount volume "${safeUrl}"`], 12000);
+        } catch (secondErr: unknown) {
+          const secondMsg = secondErr instanceof Error ? secondErr.message : String(secondErr);
+          throw new Error(secondMsg || mountWebdavErr);
+        }
       }
 
-      const finalMountPoint = getActiveDesktopMountPoint() || DESKTOP_MOUNT_POINT;
+      const finalMountPoint = (await getActiveDesktopMountPointAsync()) || DESKTOP_MOUNT_POINT;
       if (openInFinder) {
         openMountInFinder(finalMountPoint);
       }
@@ -345,9 +399,29 @@ async function startServer() {
   // JSON parsing for API routes
   app.use('/api', express.json({ limit: '25mb' }));
 
-  // Fast liveness probe for macOS Desktop App launcher & container health checks
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, desktopMode: IS_MAC_DESKTOP_MODE });
+  // Fast liveness probe for macOS Desktop App launcher, in-place updater & container health checks
+  app.get('/api/health', (req: Request, res: Response) => {
+    const build = getCurrentServerBuildMeta(req);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      desktopMode: IS_MAC_DESKTOP_MODE,
+      version: build.version,
+      buildId: build.buildId,
+    });
+  });
+
+  // Public version & deterministic build fingerprint endpoint (zero secrets)
+  app.get('/api/app/version', (req: Request, res: Response) => {
+    const build = getCurrentServerBuildMeta(req);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      version: build.version,
+      buildId: build.buildId,
+      builtAt: build.builtAt,
+      desktopMode: IS_MAC_DESKTOP_MODE,
+      updateServerUrl: build.updateServerUrl || null,
+    });
   });
 
   // Auth configuration check (exposes no secrets)
@@ -529,7 +603,7 @@ async function startServer() {
   app.post('/api/auth/logout', requireAuth, async (req: Request, res: Response) => {
     const session = (req as Request & { driveSession: ActiveSession }).driveSession;
     if (IS_MAC_DESKTOP_MODE) {
-      unmountDesktopFinderDrive();
+      await unmountDesktopFinderDriveAsync();
     }
     await logoutSession(session.token);
     clearSessionCookie(req, res);
@@ -729,6 +803,18 @@ async function startServer() {
       res.json({ items: session.index.items, lastSyncedAt: session.lastSyncedAt });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to delete item.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Permanently empty all items in Trash
+  app.delete('/api/drive/trash', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const session = (req as Request & { driveSession: ActiveSession }).driveSession;
+      await emptyTrash(session);
+      res.json({ items: session.index.items, lastSyncedAt: session.lastSyncedAt });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to empty Trash.';
       res.status(400).json({ error: msg });
     }
   });
@@ -960,9 +1046,9 @@ exec node "$APP_DIR/mac-drive.mjs"
 
   // Downloadable native macOS .dmg builder (.command) using Apple hdiutil to create ~/Desktop/TeleMount-macOS.dmg
   // and immediately mount ~/TeleMount in Finder (zero server secrets embedded; available before login).
-  app.get('/api/mac/dmg-builder-script', (_req: Request, res: Response) => {
+  app.get('/api/mac/dmg-builder-script', (req: Request, res: Response) => {
     try {
-      const script = buildMacDmgGeneratorCommand(__dirname);
+      const script = buildMacDmgGeneratorCommand(__dirname, getBaseUrl(req));
       res.setHeader('Content-Type', 'application/x-sh; charset=utf-8');
       res.setHeader('Content-Disposition', 'attachment; filename="Build-TeleMount-DMG.command"');
       res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -974,9 +1060,9 @@ exec node "$APP_DIR/mac-drive.mjs"
   });
 
   // Downloadable ready-to-run TeleMount.app bundle inside a UNIX-permission .zip for macOS Archive Utility (available before login)
-  app.get('/api/mac/app-zip', (_req: Request, res: Response) => {
+  app.get('/api/mac/app-zip', (req: Request, res: Response) => {
     try {
-      const zipBuffer = buildMacAppZipBuffer(__dirname);
+      const zipBuffer = buildMacAppZipBuffer(__dirname, getBaseUrl(req));
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', 'attachment; filename="TeleMount-macOS.zip"');
       res.setHeader('Content-Length', String(zipBuffer.length));
@@ -988,9 +1074,305 @@ exec node "$APP_DIR/mac-drive.mjs"
     }
   });
 
-  // Native macOS Desktop App endpoints: mount / open / unmount ~/TeleMount directly in Finder
-  app.get('/api/mac/desktop-status', requireAuth, (_req: Request, res: Response) => {
-    const activePoint = getActiveDesktopMountPoint();
+  // In-place update payload zip (UI + server code + build-meta.json, zero secrets)
+  app.get('/api/mac/update-bundle.zip', (req: Request, res: Response) => {
+    try {
+      const zipBuffer = buildMacUpdateBundleZipBuffer(__dirname, getBaseUrl(req));
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="telemount-update.zip"');
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(zipBuffer);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to package TeleMount update bundle.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Check whether a newer build is available (works for both Mac Desktop App & Web App)
+  app.get('/api/mac/check-update', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const local = getCurrentServerBuildMeta(req);
+
+    if (!IS_MAC_DESKTOP_MODE) {
+      res.json({
+        desktopMode: false,
+        currentVersion: local.version,
+        currentBuildId: local.buildId,
+        currentBuiltAt: local.builtAt,
+        latestVersion: local.version,
+        latestBuildId: local.buildId,
+        latestBuiltAt: local.builtAt,
+        updateAvailable: false,
+        updateServerUrl: getBaseUrl(req),
+      });
+      return;
+    }
+
+    const overrideUrl = normalizeUpdateServerUrl(
+      typeof req.query.serverUrl === 'string' ? req.query.serverUrl : undefined
+    );
+    const updateServerUrl = overrideUrl || getConfiguredUpdateServerUrl();
+    if (!updateServerUrl) {
+      res.json({
+        desktopMode: true,
+        currentVersion: local.version,
+        currentBuildId: local.buildId,
+        currentBuiltAt: local.builtAt,
+        latestVersion: local.version,
+        latestBuildId: local.buildId,
+        latestBuiltAt: local.builtAt,
+        updateAvailable: false,
+        updateServerUrl: null,
+        error: 'Update server URL is not set yet. Enter your TeleMount server URL to check for updates.',
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6500);
+    try {
+      const upstream = await fetch(`${updateServerUrl}/api/app/version`, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+      });
+      if (!upstream.ok) {
+        throw new Error(`Update server responded with HTTP ${upstream.status}`);
+      }
+      const remote = (await upstream.json()) as {
+        version?: string;
+        buildId?: string;
+        builtAt?: string;
+      };
+      if (!remote || typeof remote.buildId !== 'string' || !remote.buildId) {
+        throw new Error('Update server returned an invalid version manifest.');
+      }
+      const updateAvailable = remote.buildId !== local.buildId;
+      res.json({
+        desktopMode: true,
+        currentVersion: local.version,
+        currentBuildId: local.buildId,
+        currentBuiltAt: local.builtAt,
+        latestVersion: remote.version || local.version,
+        latestBuildId: remote.buildId,
+        latestBuiltAt: remote.builtAt || local.builtAt,
+        updateAvailable,
+        updateServerUrl,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to contact update server.';
+      res.json({
+        desktopMode: true,
+        currentVersion: local.version,
+        currentBuildId: local.buildId,
+        currentBuiltAt: local.builtAt,
+        latestVersion: local.version,
+        latestBuildId: local.buildId,
+        latestBuiltAt: local.builtAt,
+        updateAvailable: false,
+        updateServerUrl,
+        error: msg,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // Save custom update server URL in ~/.telemount-mac/update-source.json (Mac Desktop Mode)
+  app.post('/api/mac/update-source', async (req: Request, res: Response) => {
+    if (!IS_MAC_DESKTOP_MODE) {
+      res.status(400).json({ error: 'Only available in the macOS desktop app.' });
+      return;
+    }
+    if (!verifyCsrfForCookieMutation(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+    const raw = typeof req.body?.serverUrl === 'string' ? req.body.serverUrl : '';
+    const normalized = normalizeUpdateServerUrl(raw);
+    if (!normalized) {
+      res.status(400).json({ error: 'Please enter a valid https:// (or localhost) TeleMount server URL.' });
+      return;
+    }
+    await fs.promises.mkdir(DESKTOP_DATA_DIR, { recursive: true, mode: 0o700 });
+    await fs.promises.writeFile(
+      UPDATE_SOURCE_FILE,
+      JSON.stringify({ serverUrl: normalized, updatedAt: new Date().toISOString() }, null, 2),
+      { encoding: 'utf8', mode: 0o600 }
+    );
+    res.json({ ok: true, updateServerUrl: normalized });
+  });
+
+  // Download & apply an in-place update inside ~/.telemount-mac/app without uninstalling or losing login/data
+  let updateApplyInFlight = false;
+  app.post('/api/mac/apply-update', async (req: Request, res: Response) => {
+    if (!IS_MAC_DESKTOP_MODE) {
+      res.status(400).json({ error: 'In-place app updates are handled in the macOS desktop app.' });
+      return;
+    }
+    if (!verifyCsrfForCookieMutation(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+    if (updateApplyInFlight) {
+      res.status(409).json({ error: 'An update is already being installed.' });
+      return;
+    }
+
+    const overrideUrl = normalizeUpdateServerUrl(
+      typeof req.body?.serverUrl === 'string' ? req.body.serverUrl : undefined
+    );
+    const updateServerUrl = overrideUrl || getConfiguredUpdateServerUrl();
+    if (!updateServerUrl) {
+      res.status(400).json({ error: 'Update server URL is not configured.' });
+      return;
+    }
+
+    updateApplyInFlight = true;
+    const stagingDir = path.resolve(DESKTOP_DATA_DIR, `update-staging-${Date.now()}`);
+    const zipPath = path.resolve(DESKTOP_DATA_DIR, `update-bundle-${Date.now()}.zip`);
+
+    try {
+      await fs.promises.mkdir(DESKTOP_DATA_DIR, { recursive: true, mode: 0o700 });
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 45000);
+      let zipBuffer: Buffer;
+      try {
+        const resp = await fetch(`${updateServerUrl}/api/mac/update-bundle.zip`, {
+          signal: controller.signal,
+          headers: { 'Cache-Control': 'no-cache' },
+        });
+        if (!resp.ok) {
+          throw new Error(`Failed to download update bundle (HTTP ${resp.status}).`);
+        }
+        zipBuffer = Buffer.from(await resp.arrayBuffer());
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      if (zipBuffer.length < 1024) {
+        throw new Error('Downloaded update bundle appears incomplete.');
+      }
+
+      await fs.promises.writeFile(zipPath, zipBuffer);
+      // Verify archive integrity before touching the live app directory
+      await execFileAsync(MAC_BIN.unzip, ['-t', zipPath], 15000);
+      await fs.promises.mkdir(stagingDir, { recursive: true });
+      await execFileAsync(MAC_BIN.unzip, ['-oq', zipPath, '-d', stagingDir], 20000);
+
+      // Sanity-check critical files exist in extracted bundle
+      const stagedServer = path.join(stagingDir, 'server.ts');
+      const stagedDist = path.join(stagingDir, 'dist', 'index.html');
+      if (!fs.existsSync(stagedServer) || !fs.existsSync(stagedDist)) {
+        throw new Error('Update package is missing required application files.');
+      }
+
+      // Preserve the configured update server URL inside staged build-meta.json
+      const stagedMetaPath = path.join(stagingDir, 'build-meta.json');
+      let updatedVersion = '2.2.0';
+      let updatedBuildId = '';
+      if (fs.existsSync(stagedMetaPath)) {
+        try {
+          const meta = JSON.parse(await fs.promises.readFile(stagedMetaPath, 'utf8')) as {
+            version?: string;
+            buildId?: string;
+            builtAt?: string;
+            updateServerUrl?: string;
+          };
+          updatedVersion = meta.version || updatedVersion;
+          updatedBuildId = meta.buildId || '';
+          meta.updateServerUrl = updateServerUrl;
+          await fs.promises.writeFile(stagedMetaPath, JSON.stringify(meta, null, 2), 'utf8');
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      // Refresh runtime node_modules ONLY if package.json dependencies changed
+      const runtimeDir = path.resolve(DESKTOP_DATA_DIR, 'runtime');
+      const stagedPkgPath = path.join(stagingDir, 'package.json');
+      const runtimePkgPath = path.join(runtimeDir, 'package.json');
+      if (fs.existsSync(stagedPkgPath)) {
+        const nextPkg = await fs.promises.readFile(stagedPkgPath, 'utf8');
+        const prevPkg = fs.existsSync(runtimePkgPath)
+          ? await fs.promises.readFile(runtimePkgPath, 'utf8')
+          : '';
+        if (nextPkg.trim() !== prevPkg.trim()) {
+          await fs.promises.mkdir(runtimeDir, { recursive: true });
+          await fs.promises.writeFile(runtimePkgPath, nextPkg, 'utf8');
+          await execFileAsync(
+            MAC_BIN.npm,
+            ['--prefix', runtimeDir, 'install', '--no-audit', '--no-fund', '--legacy-peer-deps'],
+            120000
+          );
+        }
+      }
+
+      // Apply update files into active ~/.telemount-mac/app (preserving node_modules symlink & user credentials/sessions)
+      const workAppDir = path.resolve(DESKTOP_DATA_DIR, 'app');
+      const replaceTarget = async (destRoot: string) => {
+        for (const sub of ['dist', 'server', 'scripts', 'src']) {
+          const srcSub = path.join(stagingDir, sub);
+          const dstSub = path.join(destRoot, sub);
+          if (fs.existsSync(srcSub)) {
+            await fs.promises.rm(dstSub, { recursive: true, force: true });
+            await fs.promises.cp(srcSub, dstSub, { recursive: true });
+          }
+        }
+        for (const relFile of ['server.ts', 'tsconfig.json', 'package.json', 'build-meta.json']) {
+          const srcFile = path.join(stagingDir, relFile);
+          if (fs.existsSync(srcFile)) {
+            await fs.promises.copyFile(srcFile, path.join(destRoot, relFile));
+          }
+        }
+      };
+
+      await fs.promises.mkdir(workAppDir, { recursive: true });
+      await replaceTarget(workAppDir);
+
+      // Best-effort mirror into TeleMount.app/Contents/Resources/app when writable (never fatal if in read-only DMG)
+      const bundleDir = process.env.TELEMOUNT_APP_BUNDLE_DIR?.trim();
+      if (bundleDir && fs.existsSync(bundleDir)) {
+        await replaceTarget(bundleDir).catch(() => undefined);
+      }
+
+      // Persist the working update server URL so future update checks always use it
+      await fs.promises.writeFile(
+        UPDATE_SOURCE_FILE,
+        JSON.stringify({ serverUrl: updateServerUrl, updatedAt: new Date().toISOString() }, null, 2),
+        { encoding: 'utf8', mode: 0o600 }
+      );
+
+      res.json({
+        ok: true,
+        updatedVersion,
+        updatedBuildId,
+        restarting: true,
+      });
+
+      // Trigger supervised in-place restart (exit code 42 is caught by TeleMount.app launcher loop)
+      setTimeout(() => {
+        void unmountDesktopFinderDriveAsync()
+          .catch(() => undefined)
+          .finally(() => {
+            process.exit(42);
+          });
+      }, 350);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to install TeleMount update.';
+      res.status(500).json({ error: msg });
+    } finally {
+      updateApplyInFlight = false;
+      await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      await fs.promises.rm(zipPath, { force: true }).catch(() => undefined);
+    }
+  });
+
+  // Native macOS Desktop App endpoints: mount / open / unmount ~/TeleMount directly in Finder (100% async)
+  app.get('/api/mac/desktop-status', requireAuth, async (_req: Request, res: Response) => {
+    const activePoint = await getActiveDesktopMountPointAsync();
     res.json({
       desktopMode: IS_MAC_DESKTOP_MODE,
       mounted: activePoint !== null,
@@ -1004,8 +1386,8 @@ exec node "$APP_DIR/mac-drive.mjs"
     res.json(result);
   });
 
-  app.post('/api/mac/desktop-unmount', requireAuth, (_req: Request, res: Response) => {
-    unmountDesktopFinderDrive();
+  app.post('/api/mac/desktop-unmount', requireAuth, async (_req: Request, res: Response) => {
+    await unmountDesktopFinderDriveAsync();
     res.json({ mounted: false, mountPoint: DESKTOP_MOUNT_POINT });
   });
 
@@ -1031,9 +1413,13 @@ exec node "$APP_DIR/mac-drive.mjs"
   });
 
   if (IS_MAC_DESKTOP_MODE) {
+    let exiting = false;
     const handleExit = () => {
-      unmountDesktopFinderDrive();
-      process.exit(0);
+      if (exiting) return;
+      exiting = true;
+      void unmountDesktopFinderDriveAsync()
+        .catch(() => undefined)
+        .finally(() => process.exit(0));
     };
     process.on('SIGINT', handleExit);
     process.on('SIGTERM', handleExit);

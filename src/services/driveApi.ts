@@ -1,4 +1,5 @@
 import type {
+  AppUpdateStatus,
   AuthConfigResponse,
   DriveItem,
   ResumableUploadInitResponse,
@@ -351,6 +352,15 @@ export async function deleteDriveItem(
   return parseJsonResponse(res);
 }
 
+export async function emptyDriveTrash(): Promise<{ items: DriveItem[]; lastSyncedAt: string }> {
+  const res = await safeFetch('/api/drive/trash', {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: apiHeaders(),
+  });
+  return parseJsonResponse(res);
+}
+
 export async function fetchDriveFileBlob(itemId: string, download = false): Promise<Blob> {
   const res = await safeFetch(
     `/api/drive/file/${encodeURIComponent(itemId)}/content${download ? '?download=1' : ''}`,
@@ -518,4 +528,49 @@ export async function triggerDesktopFinderUnmount(): Promise<{
     headers: apiHeaders(),
   });
   return parseJsonResponse(res);
+}
+
+export async function checkAppUpdateApi(serverUrl?: string): Promise<AppUpdateStatus> {
+  const qs = serverUrl ? `?serverUrl=${encodeURIComponent(serverUrl)}` : '';
+  const res = await safeFetch(`/api/mac/check-update${qs}`, {
+    credentials: 'include',
+    cache: 'no-store',
+    headers: apiHeaders(),
+  });
+  return parseJsonResponse<AppUpdateStatus>(res);
+}
+
+export async function setDesktopUpdateSourceApi(
+  serverUrl: string
+): Promise<{ ok: boolean; updateServerUrl: string }> {
+  const res = await safeFetch('/api/mac/update-source', {
+    method: 'POST',
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ serverUrl }),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function applyDesktopUpdateApi(
+  serverUrl?: string
+): Promise<{ ok: boolean; updatedVersion: string; updatedBuildId: string; restarting: boolean }> {
+  const res = await safeFetch('/api/mac/apply-update', {
+    method: 'POST',
+    credentials: 'include',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(serverUrl ? { serverUrl } : {}),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function fetchHealthProbe(): Promise<{
+  ok: boolean;
+  desktopMode: boolean;
+  version?: string;
+  buildId?: string;
+}> {
+  const res = await fetch('/api/health', { cache: 'no-store' });
+  if (!res.ok) throw new Error('Health check failed');
+  return res.json();
 }

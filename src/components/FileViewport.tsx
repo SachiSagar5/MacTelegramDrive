@@ -44,6 +44,7 @@ interface FileViewportProps {
   onTrashItem: (item: DriveItem) => void;
   onRestoreItem: (item: DriveItem) => void;
   onPermanentDelete: (item: DriveItem) => void;
+  onEmptyTrash?: () => void;
   onDropFiles: (files: FileList) => void;
   onNewFolder: () => void;
   onNewDocument: () => void;
@@ -69,6 +70,7 @@ export function FileViewport({
   onTrashItem,
   onRestoreItem,
   onPermanentDelete,
+  onEmptyTrash,
   onDropFiles,
   onNewFolder,
   onNewDocument,
@@ -210,6 +212,25 @@ export function FileViewport({
         </div>
       )}
 
+      {/* Trash section utility header */}
+      {activeSection === 'trash' && visibleItems.length > 0 && (
+        <div className="px-4 py-2.5 flex items-center justify-between gap-3 border-b border-[#E5E7EB] dark:border-[#2A2C32] bg-[#FAFAFB] dark:bg-[#17181C] shrink-0">
+          <span className="text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+            {visibleItems.length} {visibleItems.length === 1 ? 'item' : 'items'} in Trash — restore anytime or delete permanently.
+          </span>
+          {onEmptyTrash && (
+            <button
+              type="button"
+              onClick={onEmptyTrash}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-[#DC2626]/30 text-[#DC2626] dark:text-[#FCA5A5] hover:bg-[#FEE2E2]/70 dark:hover:bg-[#3B191B] transition-colors whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Empty Trash</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Loading skeleton */}
       {loading ? (
         <div className="p-4 space-y-2">
@@ -293,10 +314,46 @@ export function FileViewport({
                       : 'border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] hover:bg-[#F9FAFB] dark:hover:bg-[#23252B]'
                   }`}
                 >
-                  <div className="w-full flex items-center justify-end h-4">
-                    {item.starred && !item.trashed && (
-                      <Star className="w-3.5 h-3.5 fill-[#F59E0B] text-[#F59E0B]" />
-                    )}
+                  <div className="w-full flex items-center justify-between h-5">
+                    <div>
+                      {item.starred && !item.trashed && (
+                        <Star className="w-3.5 h-3.5 fill-[#F59E0B] text-[#F59E0B]" />
+                      )}
+                    </div>
+                    <div
+                      className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {item.trashed ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onRestoreItem(item)}
+                            title="Restore item"
+                            className="p-1 rounded text-[#6B7280] hover:text-[#007AFF] hover:bg-black/5 dark:hover:bg-white/10"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onPermanentDelete(item)}
+                            title="Delete permanently"
+                            className="p-1 rounded text-[#6B7280] hover:text-[#DC2626] hover:bg-[#FEE2E2]/60 dark:hover:bg-[#3B191B]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onTrashItem(item)}
+                          title="Move to Trash"
+                          className="p-1 rounded text-[#6B7280] hover:text-[#DC2626] hover:bg-[#FEE2E2]/60 dark:hover:bg-[#3B191B]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="my-2 relative flex items-center justify-center w-full h-16">
                     {thumbUrl ? (

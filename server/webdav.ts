@@ -9,11 +9,11 @@ import {
   type ActiveSession,
   copyItemInDrive,
   createFolder,
-  downloadFileFromDrive,
-  downloadFileRangeFromDrive,
   guessMimeType,
+  resolvePlaybackMimeType,
   restoreSessionByWebDavCredentials,
   sanitizeItemName,
+  streamFileFromDrive,
   updateItemMetadata,
   uploadFilePathToDrive,
   uploadFileToDrive,
@@ -49,12 +49,27 @@ function isMacFinderMetaName(name: string): boolean {
     name.startsWith('._') ||
     name === '.DS_Store' ||
     name === '.metadata_never_index' ||
+    name === '.ql_disablethumbnails' ||
     name === '.localized' ||
     name === '.TemporaryItems' ||
     name === '.Spotlight-V100' ||
     name === '.Trashes' ||
+    name === '.Trash' ||
     name === '.fseventsd'
   );
+}
+
+function isVirtualNoIndexFile(segments: string[]): boolean {
+  return (
+    segments.length === 1 &&
+    (segments[0] === '.metadata_never_index' || segments[0] === '.ql_disablethumbnails')
+  );
+}
+
+function isTrashDestinationPath(segments: string[]): boolean {
+  if (segments.length === 0) return false;
+  const first = segments[0];
+  return first === '.Trashes' || first === '.Trash';
 }
 
 function normalizeEphemeralKey(segments: string[]): string {
@@ -309,6 +324,21 @@ export function createWebDavRouter(): express.Router {
       if (method === 'PROPFIND') {
         const usedBytes = computeUsedBytes(session.index.items);
 
+        // Advertise virtual .metadata_never_index / .ql_disablethumbnails so macOS Spotlight & QuickLook never freeze Finder crawling Telegram
+        if (isVirtualNoIndexFile(segments)) {
+          const virtualEntry: EphemeralEntry = {
+            data: Buffer.alloc(0),
+            updatedAt: session.index.updatedAt || new Date().toISOString(),
+            mimeType: 'application/octet-stream',
+          };
+          const xml = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+${buildEphemeralPropResponse(encodeHrefPath(segments), segments[0], virtualEntry)}
+</D:multistatus>`;
+          res.status(207).setHeader('Content-Type', 'application/xml; charset=utf-8').send(xml);
+          return;
+        }
+
         if (segments.length > 0 && !item) {
           if (ephemeralEntry && leafName) {
             const xml = `<?xml version="1.0" encoding="utf-8"?>
@@ -322,7 +352,9 @@ ${buildEphemeralPropResponse(encodeHrefPath(segments), leafName, ephemeralEntry)
           return;
         }
 
-        const depth = String(req.headers.depth ?? '1');
+        // Cap Depth to '0' or '1' (never 'infinity') so Finder/Spotlight cannot trigger recursive full-drive hangs
+        const rawDepth = String(req.headers.depth ?? '1').trim().toLowerCase();
+        const depth = rawDepth === '0' ? '0' : '1';
         const responses: string[] = [buildPropResponse(encodeHrefPath(segments), item, usedBytes)];
 
         if (depth !== '0' && (!item || item.type === 'folder')) {
@@ -330,6 +362,14 @@ ${buildEphemeralPropResponse(encodeHrefPath(segments), leafName, ephemeralEntry)
           const children = session.index.items.filter((entry) => !entry.trashed && entry.parentId === parentId);
           for (const child of children) {
             responses.push(buildPropResponse(encodeHrefPath([...segments, child.name]), child, usedBytes));
+          }
+          if (segments.length === 0) {
+            const noIndexEntry: EphemeralEntry = {
+              data: Buffer.alloc(0),
+              updatedAt: session.index.updatedAt || new Date().toISOString(),
+              mimeType: 'application/octet-stream',
+            };
+            responses.push(buildEphemeralPropResponse('/webdav/.metadata_never_index', '.metadata_never_index', noIndexEntry));
           }
           // Include any staged 0-byte files in this folder so Finder sees them mid-copy
           const prefix = segments.length > 0 ? `${ephemeralKey}/` : '';
@@ -371,6 +411,12 @@ ${responses.join('\n')}
       }
 
       if (method === 'HEAD') {
+        if (isVirtualNoIndexFile(segments)) {
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Content-Length', '0');
+          res.status(200).end();
+          return;
+        }
         if (segments.length === 0 || (item && item.type === 'folder')) {
           res.setHeader('Content-Type', 'httpd/unix-directory');
           res.status(200).end();
@@ -389,7 +435,7 @@ ${responses.join('\n')}
           return;
         }
         res.setHeader('Accept-Ranges', 'bytes');
-        res.setHeader('Content-Type', item.mimeType || 'application/octet-stream');
+        res.setHeader('Content-Type', resolvePlaybackMimeType(item));
         res.setHeader('Content-Length', String(item.size));
         res.setHeader('Last-Modified', new Date(item.updatedAt).toUTCString());
         res.status(200).end();
@@ -397,6 +443,12 @@ ${responses.join('\n')}
       }
 
       if (method === 'GET') {
+        if (isVirtualNoIndexFile(segments)) {
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Content-Length', '0');
+          res.status(200).end();
+          return;
+        }
         if (!item && ephemeralEntry) {
           res.setHeader('Content-Type', ephemeralEntry.mimeType);
           res.setHeader('Content-Length', String(ephemeralEntry.data.length));
@@ -409,30 +461,69 @@ ${responses.join('\n')}
           return;
         }
 
-        res.setHeader('Accept-Ranges', 'bytes');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-        res.setHeader('Last-Modified', new Date(item.updatedAt).toUTCString());
+        // Stream directly chunk-by-chunk from Telegram with immediate abort when Finder closes probe connections
+        let aborted = false;
+        const markAborted = () => {
+          aborted = true;
+        };
+        req.on('aborted', markAborted);
+        res.on('close', markAborted);
 
-        const rangeHeader = req.headers.range;
-        if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
-          const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
-          if (match) {
-            const start = Number.parseInt(match[1], 10);
-            const end = match[2] ? Number.parseInt(match[2], 10) : undefined;
-            const part = await downloadFileRangeFromDrive(session, item.id, start, end);
-            res.setHeader('Content-Type', item.mimeType || 'application/octet-stream');
-            res.setHeader('Content-Range', `bytes ${part.start}-${part.end}/${part.totalSize}`);
-            res.setHeader('Content-Length', String(part.buffer.length));
-            res.status(206).send(part.buffer);
-            return;
+        try {
+          const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+          await streamFileFromDrive(session, item.id, {
+            rangeHeader,
+            isAborted: () => aborted || res.destroyed || res.writableEnded,
+            onHeaders: (info) => {
+              res.setHeader('Accept-Ranges', 'bytes');
+              res.setHeader('X-Content-Type-Options', 'nosniff');
+              res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+              res.setHeader('Last-Modified', new Date(info.item.updatedAt).toUTCString());
+              res.setHeader('Content-Type', resolvePlaybackMimeType(info.item));
+
+              if (info.status === 416) {
+                res.setHeader('Content-Range', `bytes */${info.totalSize}`);
+                res.status(416).end();
+                return;
+              }
+              if (info.status === 206) {
+                res.setHeader('Content-Range', `bytes ${info.start}-${info.end}/${info.totalSize}`);
+                res.setHeader('Content-Length', String(info.contentLength));
+                res.status(206);
+              } else {
+                res.setHeader('Content-Length', String(info.contentLength));
+                res.status(200);
+              }
+              if (info.contentLength === 0) {
+                res.end();
+              }
+            },
+            onChunk: async (chunk) => {
+              if (aborted || res.destroyed || res.writableEnded) return;
+              const ok = res.write(chunk);
+              if (!ok) {
+                await new Promise<void>((resolve) => {
+                  const done = () => {
+                    res.off('drain', done);
+                    res.off('close', done);
+                    res.off('error', done);
+                    resolve();
+                  };
+                  res.once('drain', done);
+                  res.once('close', done);
+                  res.once('error', done);
+                });
+              }
+            },
+          });
+
+          if (!res.writableEnded && !res.destroyed) {
+            res.end();
           }
+        } finally {
+          req.off('aborted', markAborted);
+          res.off('close', markAborted);
         }
-
-        const { buffer } = await downloadFileFromDrive(session, item.id);
-        res.setHeader('Content-Type', item.mimeType || 'application/octet-stream');
-        res.setHeader('Content-Length', String(buffer.length));
-        res.status(200).send(buffer);
         return;
       }
 
@@ -552,6 +643,13 @@ ${responses.join('\n')}
 
         if (!item) {
           res.status(404).send('Not Found');
+          return;
+        }
+
+        // Handle macOS Finder Cmd+Delete / Move to Trash (Finder sends MOVE to /.Trashes/<uid>/<name>)
+        if (method === 'MOVE' && isTrashDestinationPath(destSegments)) {
+          await updateItemMetadata(session, item.id, { trashed: true });
+          res.status(201).end();
           return;
         }
 

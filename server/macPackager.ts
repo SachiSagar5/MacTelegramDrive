@@ -1,6 +1,16 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
+
+export const APP_VERSION = '2.2.0';
+
+export interface BuildMeta {
+  version: string;
+  buildId: string;
+  builtAt: string;
+  updateServerUrl?: string;
+}
 
 // ---- Minimal zero-dependency PNG + Apple ICNS generator for TeleMount.app ----
 
@@ -151,9 +161,9 @@ export function buildInfoPlist(): string {
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>210</string>
+  <string>220</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
@@ -168,7 +178,7 @@ export function buildDesktopRuntimePackageJson(): string {
     {
       name: 'telemount-desktop-runtime',
       private: true,
-      version: '2.1.0',
+      version: APP_VERSION,
       type: 'module',
       dependencies: {
         dotenv: '^17.2.3',
@@ -182,6 +192,99 @@ export function buildDesktopRuntimePackageJson(): string {
     null,
     2
   );
+}
+
+function hashDirectoryInto(dir: string, relPrefix: string, hash: crypto.Hash, latestMtime: { value: number }): void {
+  if (!fs.existsSync(dir)) return;
+  const entries = fs
+    .readdirSync(dir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  for (const ent of entries) {
+    if (ent.name === 'node_modules' || ent.name.startsWith('.')) continue;
+    const abs = path.join(dir, ent.name);
+    const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+    if (ent.isDirectory()) {
+      hashDirectoryInto(abs, rel, hash, latestMtime);
+    } else if (ent.isFile()) {
+      try {
+        const stat = fs.statSync(abs);
+        if (stat.mtimeMs > latestMtime.value) latestMtime.value = stat.mtimeMs;
+        hash.update(rel);
+        hash.update('\0');
+        hash.update(fs.readFileSync(abs));
+        hash.update('\0');
+      } catch {
+        // Ignore transient file read errors during dev rebuilds
+      }
+    }
+  }
+}
+
+export function computeBuildInfo(rootDir: string, updateServerUrl?: string): BuildMeta {
+  const hash = crypto.createHash('sha256');
+  const latestMtime = { value: 0 };
+
+  hash.update(APP_VERSION);
+  hash.update('\0');
+  hash.update(buildDesktopRuntimePackageJson());
+  hash.update('\0');
+
+  for (const relFile of ['server.ts', 'tsconfig.json']) {
+    const abs = path.resolve(rootDir, relFile);
+    if (fs.existsSync(abs)) {
+      try {
+        const stat = fs.statSync(abs);
+        if (stat.mtimeMs > latestMtime.value) latestMtime.value = stat.mtimeMs;
+        hash.update(relFile);
+        hash.update('\0');
+        hash.update(fs.readFileSync(abs));
+        hash.update('\0');
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  // Always include server, scripts, and compiled dist (plus src/ in dev mode so any live edit triggers update notice)
+  const dirsToHash =
+    process.env.NODE_ENV !== 'production'
+      ? ['server', 'scripts', 'src', 'dist']
+      : ['dist', 'server', 'scripts', 'src/types'];
+
+  for (const sub of dirsToHash) {
+    hashDirectoryInto(path.resolve(rootDir, sub), sub, hash, latestMtime);
+  }
+
+  const buildId = hash.digest('hex').slice(0, 12);
+  const builtAt = latestMtime.value > 0 ? new Date(latestMtime.value).toISOString() : new Date().toISOString();
+
+  return {
+    version: APP_VERSION,
+    buildId,
+    builtAt,
+    ...(updateServerUrl ? { updateServerUrl } : {}),
+  };
+}
+
+export function readInstalledBuildMeta(rootDir: string): BuildMeta {
+  try {
+    const metaPath = path.resolve(rootDir, 'build-meta.json');
+    if (fs.existsSync(metaPath)) {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<BuildMeta>;
+      if (parsed && typeof parsed.buildId === 'string' && parsed.buildId.length > 0) {
+        return {
+          version: typeof parsed.version === 'string' ? parsed.version : APP_VERSION,
+          buildId: parsed.buildId,
+          builtAt: typeof parsed.builtAt === 'string' ? parsed.builtAt : new Date().toISOString(),
+          updateServerUrl: typeof parsed.updateServerUrl === 'string' ? parsed.updateServerUrl : undefined,
+        };
+      }
+    }
+  } catch {
+    // Fall back to computed build info
+  }
+  return computeBuildInfo(rootDir);
 }
 
 /**
@@ -291,9 +394,31 @@ if [ ! -f "$CONFIG_ENV" ]; then
   chmod 600 "$CONFIG_ENV"
 fi
 
-# 3. Sync bundled UI + server code into ~/.telemount-mac/app
-rm -rf "$WORK_APP/dist" "$WORK_APP/server" "$WORK_APP/scripts" "$WORK_APP/src"
-cp -R "$BUNDLED_APP/." "$WORK_APP/"
+# 3. Sync bundled UI + server code into ~/.telemount-mac/app ONLY on first launch
+#    or when the .app bundle is strictly newer than an already-installed in-place update!
+SHOULD_SYNC_BUNDLE=1
+if [ -f "$WORK_APP/server.ts" ] && [ -f "$WORK_APP/build-meta.json" ] && [ -f "$BUNDLED_APP/build-meta.json" ]; then
+  SYNC_DECISION=$(node -e '
+    const fs = require("fs");
+    try {
+      const work = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const bundled = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+      const workTs = Date.parse(work.builtAt || "") || 0;
+      const bundledTs = Date.parse(bundled.builtAt || "") || 0;
+      console.log(bundledTs > workTs ? "sync" : "keep");
+    } catch {
+      console.log("sync");
+    }
+  ' "$WORK_APP/build-meta.json" "$BUNDLED_APP/build-meta.json" 2>/dev/null || echo "sync")
+  if [ "$SYNC_DECISION" = "keep" ]; then
+    SHOULD_SYNC_BUNDLE=0
+  fi
+fi
+
+if [ "$SHOULD_SYNC_BUNDLE" -eq 1 ]; then
+  rm -rf "$WORK_APP/dist" "$WORK_APP/server" "$WORK_APP/scripts" "$WORK_APP/src"
+  cp -R "$BUNDLED_APP/." "$WORK_APP/"
+fi
 
 # 4. Install lean server runtime dependencies once (~5s first run only)
 if [ ! -x "$RUNTIME_DIR/node_modules/.bin/tsx" ] || [ ! -d "$RUNTIME_DIR/node_modules/telegram" ] || [ ! -d "$RUNTIME_DIR/node_modules/express" ]; then
@@ -328,9 +453,9 @@ fi
   show_alert "TeleMount local server did not respond on $APP_URL. Check ~/.telemount-mac/server.log for details."
 ) </dev/null >/dev/null 2>&1 &
 
-# 6. Run the local TeleMount server in the foreground of TeleMount.app (via exec)
-# Keeping the server as the app's own foreground process guarantees macOS LaunchServices
-# never reaps it in the background and Cmd+Q cleanly unmounts ~/TeleMount!
+# 6. Run the local TeleMount server in a supervised in-place update loop.
+#    Exit code 42 means an in-place update was installed into ~/.telemount-mac/app
+#    and the launcher should immediately restart the updated server without uninstalling!
 set -a
 # shellcheck disable=SC1090
 source "$CONFIG_ENV"
@@ -341,10 +466,38 @@ export PORT="$PORT"
 export APP_URL="$APP_URL"
 export TELEMOUNT_DESKTOP_MODE=1
 export TELEMOUNT_DATA_DIR="$DATA_DIR"
+export TELEMOUNT_APP_BUNDLE_DIR="$BUNDLED_APP"
 
-echo $$ > "$PID_FILE"
+CHILD_PID=""
+cleanup_child() {
+  if [ -n "$CHILD_PID" ]; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"
+  exit 0
+}
+trap cleanup_child INT TERM
+
 cd "$WORK_APP"
-exec "$RUNTIME_DIR/node_modules/.bin/tsx" "$WORK_APP/server.ts" >>"$LOG_FILE" 2>&1
+while true; do
+  ln -sfn "$RUNTIME_DIR/node_modules" "$WORK_APP/node_modules"
+  "$RUNTIME_DIR/node_modules/.bin/tsx" "$WORK_APP/server.ts" >>"$LOG_FILE" 2>&1 &
+  CHILD_PID=$!
+  echo "$CHILD_PID" > "$PID_FILE"
+  set +e
+  wait "$CHILD_PID"
+  EXIT_CODE=$?
+  set -e
+  CHILD_PID=""
+  if [ "$EXIT_CODE" -eq 42 ]; then
+    notify_mac "TeleMount updated! Restarting..."
+    sleep 0.3
+    continue
+  fi
+  rm -f "$PID_FILE"
+  exit "$EXIT_CODE"
+done
 `;
 }
 
@@ -485,7 +638,11 @@ function collectDirectoryFiles(baseDir: string, relPrefix: string, out: ZipEntry
   }
 }
 
-export function collectDesktopAppPayloadEntries(rootDir: string, prefix = ''): ZipEntry[] {
+export function collectDesktopAppPayloadEntries(
+  rootDir: string,
+  prefix = '',
+  updateServerUrl?: string
+): ZipEntry[] {
   const p = (rel: string) => (prefix ? `${prefix}/${rel}` : rel);
   const entries: ZipEntry[] = [];
 
@@ -497,6 +654,14 @@ export function collectDesktopAppPayloadEntries(rootDir: string, prefix = ''): Z
   entries.push({
     name: p('package.json'),
     data: Buffer.from(buildDesktopRuntimePackageJson(), 'utf8'),
+    mode: 0o644,
+  });
+
+  // Deterministic build metadata so the Mac app knows its exact buildId and update server URL
+  const buildMeta = computeBuildInfo(rootDir, updateServerUrl);
+  entries.push({
+    name: p('build-meta.json'),
+    data: Buffer.from(JSON.stringify(buildMeta, null, 2), 'utf8'),
     mode: 0o644,
   });
 
@@ -530,9 +695,17 @@ export function collectDesktopAppPayloadEntries(rootDir: string, prefix = ''): Z
   return entries;
 }
 
-export function buildMacAppZipBuffer(rootDir: string): Buffer {
+export function buildMacUpdateBundleZipBuffer(rootDir: string, updateServerUrl?: string): Buffer {
+  return createUnixZipBuffer(collectDesktopAppPayloadEntries(rootDir, '', updateServerUrl));
+}
+
+export function buildMacAppZipBuffer(rootDir: string, updateServerUrl?: string): Buffer {
   const icns = generateTeleMountIcns();
-  const appPayload = collectDesktopAppPayloadEntries(rootDir, 'TeleMount-macOS/TeleMount.app/Contents/Resources/app');
+  const appPayload = collectDesktopAppPayloadEntries(
+    rootDir,
+    'TeleMount-macOS/TeleMount.app/Contents/Resources/app',
+    updateServerUrl
+  );
 
   // IMPORTANT: Package under TeleMount-macOS/ inside TeleMount-macOS.zip (never *.app.zip)
   const entries: ZipEntry[] = [
@@ -584,8 +757,10 @@ export function buildMacAppZipBuffer(rootDir: string): Buffer {
  * + Login screen + local Telegram/WebDAV backend), mounts the DMG, and opens
  * `TeleMount.app` immediately in a native macOS app window.
  */
-export function buildMacDmgGeneratorCommand(rootDir: string): string {
-  const payloadZipB64 = createUnixZipBuffer(collectDesktopAppPayloadEntries(rootDir)).toString('base64');
+export function buildMacDmgGeneratorCommand(rootDir: string, updateServerUrl?: string): string {
+  const payloadZipB64 = createUnixZipBuffer(
+    collectDesktopAppPayloadEntries(rootDir, '', updateServerUrl)
+  ).toString('base64');
   const plistB64 = Buffer.from(buildInfoPlist(), 'utf8').toString('base64');
   const launcherB64 = Buffer.from(buildAppLauncherScript(), 'utf8').toString('base64');
   const icnsB64 = generateTeleMountIcns().toString('base64');

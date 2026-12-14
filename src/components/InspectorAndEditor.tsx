@@ -6,6 +6,7 @@ import {
   FolderInput,
   Maximize2,
   Play,
+  RotateCcw,
   Save,
   Star,
   Trash2,
@@ -38,6 +39,8 @@ interface InspectorPanelProps {
   onMove: (item: DriveItem) => void;
   onToggleStar: (item: DriveItem) => void;
   onTrash: (item: DriveItem) => void;
+  onRestore?: (item: DriveItem) => void;
+  onPermanentDelete?: (item: DriveItem) => void;
   onClose: () => void;
 }
 
@@ -53,6 +56,8 @@ export function InspectorPanel({
   onMove,
   onToggleStar,
   onTrash,
+  onRestore,
+  onPermanentDelete,
   onClose,
 }: InspectorPanelProps) {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -324,7 +329,30 @@ export function InspectorPanel({
         </div>
 
         {/* Secondary actions */}
-        {!item.trashed && (
+        {item.trashed ? (
+          <div className="border-t border-[#E5E7EB] dark:border-[#2A2C32] pt-3 space-y-1 text-xs">
+            {onRestore && (
+              <button
+                type="button"
+                onClick={() => onRestore(item)}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[#007AFF] hover:bg-[#007AFF]/10"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Restore from Trash</span>
+              </button>
+            )}
+            {onPermanentDelete && (
+              <button
+                type="button"
+                onClick={() => onPermanentDelete(item)}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[#DC2626] hover:bg-[#FEE2E2]/60 dark:hover:bg-[#3B191B]"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Permanently</span>
+              </button>
+            )}
+          </div>
+        ) : (
           <div className="border-t border-[#E5E7EB] dark:border-[#2A2C32] pt-3 space-y-1 text-xs">
             <button
               type="button"
