@@ -60,23 +60,70 @@ if (!fs.existsSync(MULTER_TMP_DIR)) {
   fs.mkdirSync(MULTER_TMP_DIR, { recursive: true });
 }
 
-function isDesktopDriveMounted(): boolean {
-  if (!IS_MAC_DESKTOP_MODE) return false;
+const MAC_BIN = {
+  mount: fs.existsSync('/sbin/mount') ? '/sbin/mount' : 'mount',
+  umount: fs.existsSync('/sbin/umount') ? '/sbin/umount' : 'umount',
+  mountWebdav: fs.existsSync('/sbin/mount_webdav') ? '/sbin/mount_webdav' : 'mount_webdav',
+  diskutil: fs.existsSync('/usr/sbin/diskutil') ? '/usr/sbin/diskutil' : 'diskutil',
+  open: fs.existsSync('/usr/bin/open') ? '/usr/bin/open' : 'open',
+  osascript: fs.existsSync('/usr/bin/osascript') ? '/usr/bin/osascript' : 'osascript',
+};
+
+function getActiveDesktopMountPoint(): string | null {
+  if (!IS_MAC_DESKTOP_MODE) return null;
   try {
-    const out = execFileSync('mount', [], { encoding: 'utf8' });
-    return out.includes(` on ${DESKTOP_MOUNT_POINT} `);
+    const out = execFileSync(MAC_BIN.mount, [], { encoding: 'utf8', timeout: 5000 });
+    const lines = out.split(/\r?\n/);
+    for (const line of lines) {
+      if (line.includes(` on ${DESKTOP_MOUNT_POINT} `)) {
+        return DESKTOP_MOUNT_POINT;
+      }
+    }
+    // Also detect Finder / osascript WebDAV mounts under /Volumes/* pointing to this local server
+    const localNeedle = `127.0.0.1:${PORT}/webdav`;
+    const localhostNeedle = `localhost:${PORT}/webdav`;
+    for (const line of lines) {
+      if (line.includes(localNeedle) || line.includes(localhostNeedle)) {
+        const m = /\son\s+(.+?)\s+\(/.exec(line);
+        if (m && m[1]) {
+          return m[1].trim();
+        }
+      }
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
+function isDesktopDriveMounted(): boolean {
+  return getActiveDesktopMountPoint() !== null;
+}
+
+function openMountInFinder(mountPoint: string): void {
+  if (!IS_MAC_DESKTOP_MODE) return;
+  const safePath = mountPoint.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  execFile(
+    MAC_BIN.osascript,
+    ['-e', 'tell application "Finder"', '-e', `open POSIX file "${safePath}"`, '-e', 'activate', '-e', 'end tell'],
+    { timeout: 8000 },
+    (err) => {
+      if (err) {
+        execFile(MAC_BIN.open, [mountPoint], { timeout: 8000 }, () => undefined);
+      }
+    }
+  );
+}
+
 function unmountDesktopFinderDrive(): void {
-  if (!IS_MAC_DESKTOP_MODE || !isDesktopDriveMounted()) return;
+  if (!IS_MAC_DESKTOP_MODE) return;
+  const activePoint = getActiveDesktopMountPoint();
+  if (!activePoint) return;
   try {
-    execFileSync('umount', [DESKTOP_MOUNT_POINT], { stdio: 'ignore' });
+    execFileSync(MAC_BIN.umount, [activePoint], { stdio: 'ignore', timeout: 8000 });
   } catch {
     try {
-      execFileSync('diskutil', ['unmount', 'force', DESKTOP_MOUNT_POINT], { stdio: 'ignore' });
+      execFileSync(MAC_BIN.diskutil, ['unmount', 'force', activePoint], { stdio: 'ignore', timeout: 8000 });
     } catch {
       // Ignore if already unmounted
     }
@@ -92,39 +139,78 @@ async function ensureDesktopFinderMounted(
   if (!IS_MAC_DESKTOP_MODE) {
     return { mounted: false, mountPoint: DESKTOP_MOUNT_POINT, error: 'Not running in macOS desktop mode.' };
   }
-  if (desktopMountInFlight) return desktopMountInFlight;
+
+  if (desktopMountInFlight) {
+    const existing = await desktopMountInFlight;
+    if (existing.mounted && openInFinder) {
+      openMountInFinder(existing.mountPoint);
+    }
+    return existing;
+  }
 
   desktopMountInFlight = (async () => {
     try {
-      if (isDesktopDriveMounted()) {
+      const existingMount = getActiveDesktopMountPoint();
+      if (existingMount) {
         try {
-          fs.readdirSync(DESKTOP_MOUNT_POINT);
-          if (openInFinder) execFile('open', [DESKTOP_MOUNT_POINT], () => undefined);
-          return { mounted: true, mountPoint: DESKTOP_MOUNT_POINT };
+          fs.readdirSync(existingMount);
+          if (openInFinder) openMountInFinder(existingMount);
+          return { mounted: true, mountPoint: existingMount };
         } catch {
           unmountDesktopFinderDrive();
         }
       }
 
       fs.mkdirSync(DESKTOP_MOUNT_POINT, { recursive: true });
-      const authUrl = `http://${encodeURIComponent(session.webdavUser)}:${encodeURIComponent(session.webdavPass)}@127.0.0.1:${PORT}/webdav`;
+      const authUrl = `http://${encodeURIComponent(session.webdavUser)}:${encodeURIComponent(session.webdavPass)}@127.0.0.1:${PORT}/webdav/`;
+      let mountWebdavErr = '';
 
-      await new Promise<void>((resolve, reject) => {
-        execFile('mount_webdav', ['-v', 'TeleMount', authUrl, DESKTOP_MOUNT_POINT], (err, _stdout, stderr) => {
-          if (err) {
-            reject(new Error(stderr?.trim() || err.message));
-            return;
-          }
-          resolve();
+      // Primary: mount directly at ~/TeleMount using macOS mount_webdav
+      try {
+        await new Promise<void>((resolve, reject) => {
+          execFile(
+            MAC_BIN.mountWebdav,
+            ['-S', '-v', 'TeleMount', authUrl, DESKTOP_MOUNT_POINT],
+            { timeout: 15000 },
+            (err, _stdout, stderr) => {
+              if (err) {
+                reject(new Error(stderr?.trim() || err.message));
+                return;
+              }
+              resolve();
+            }
+          );
         });
-      });
+      } catch (firstErr: unknown) {
+        mountWebdavErr = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        console.warn('[TeleMount] mount_webdav primary attempt failed, trying Finder mount volume:', mountWebdavErr);
 
-      if (openInFinder) {
-        execFile('open', [DESKTOP_MOUNT_POINT], () => undefined);
+        // Fallback: native macOS Finder NetAuthAgent mount volume (works even when TCC restricts ~/TeleMount)
+        const safeUrl = authUrl.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        await new Promise<void>((resolve, reject) => {
+          execFile(
+            MAC_BIN.osascript,
+            ['-e', `mount volume "${safeUrl}"`],
+            { timeout: 15000 },
+            (err, _stdout, stderr) => {
+              if (err) {
+                reject(new Error(stderr?.trim() || err.message || mountWebdavErr));
+                return;
+              }
+              resolve();
+            }
+          );
+        });
       }
-      return { mounted: true, mountPoint: DESKTOP_MOUNT_POINT };
+
+      const finalMountPoint = getActiveDesktopMountPoint() || DESKTOP_MOUNT_POINT;
+      if (openInFinder) {
+        openMountInFinder(finalMountPoint);
+      }
+      return { mounted: true, mountPoint: finalMountPoint };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to mount ~/TeleMount in Finder.';
+      console.warn('[TeleMount] Finder mount error:', msg);
       return { mounted: false, mountPoint: DESKTOP_MOUNT_POINT, error: msg };
     } finally {
       desktopMountInFlight = null;
@@ -814,7 +900,7 @@ fi
 
   // Downloadable self-contained Native Mac Drive launcher (Tele2Drive architecture for macOS)
   // Runs directly on the user's Mac on 127.0.0.1 — zero cloud proxy issues, zero kexts, zero server secrets embedded.
-  app.get('/api/mac/local-drive-script', requireAuth, (_req: Request, res: Response) => {
+  app.get('/api/mac/local-drive-script', (_req: Request, res: Response) => {
     try {
       const daemonPath = path.resolve(__dirname, 'scripts', 'mac-drive.mjs');
       const daemonSource = fs.readFileSync(daemonPath, 'utf8');
@@ -873,8 +959,8 @@ exec node "$APP_DIR/mac-drive.mjs"
   });
 
   // Downloadable native macOS .dmg builder (.command) using Apple hdiutil to create ~/Desktop/TeleMount-macOS.dmg
-  // and immediately mount ~/TeleMount in Finder (zero server secrets embedded).
-  app.get('/api/mac/dmg-builder-script', requireAuth, (_req: Request, res: Response) => {
+  // and immediately mount ~/TeleMount in Finder (zero server secrets embedded; available before login).
+  app.get('/api/mac/dmg-builder-script', (_req: Request, res: Response) => {
     try {
       const script = buildMacDmgGeneratorCommand(__dirname);
       res.setHeader('Content-Type', 'application/x-sh; charset=utf-8');
@@ -887,8 +973,8 @@ exec node "$APP_DIR/mac-drive.mjs"
     }
   });
 
-  // Downloadable ready-to-run TeleMount.app bundle inside a UNIX-permission .zip for macOS Archive Utility
-  app.get('/api/mac/app-zip', requireAuth, (_req: Request, res: Response) => {
+  // Downloadable ready-to-run TeleMount.app bundle inside a UNIX-permission .zip for macOS Archive Utility (available before login)
+  app.get('/api/mac/app-zip', (_req: Request, res: Response) => {
     try {
       const zipBuffer = buildMacAppZipBuffer(__dirname);
       res.setHeader('Content-Type', 'application/zip');
@@ -904,17 +990,18 @@ exec node "$APP_DIR/mac-drive.mjs"
 
   // Native macOS Desktop App endpoints: mount / open / unmount ~/TeleMount directly in Finder
   app.get('/api/mac/desktop-status', requireAuth, (_req: Request, res: Response) => {
+    const activePoint = getActiveDesktopMountPoint();
     res.json({
       desktopMode: IS_MAC_DESKTOP_MODE,
-      mounted: isDesktopDriveMounted(),
-      mountPoint: DESKTOP_MOUNT_POINT,
+      mounted: activePoint !== null,
+      mountPoint: activePoint || DESKTOP_MOUNT_POINT,
     });
   });
 
   app.post('/api/mac/desktop-mount', requireAuth, async (req: Request, res: Response) => {
     const session = (req as Request & { driveSession: ActiveSession }).driveSession;
     const result = await ensureDesktopFinderMounted(session, true);
-    res.status(result.mounted ? 200 : 500).json(result);
+    res.json(result);
   });
 
   app.post('/api/mac/desktop-unmount', requireAuth, (_req: Request, res: Response) => {

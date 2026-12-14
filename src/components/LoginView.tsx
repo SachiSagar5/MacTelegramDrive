@@ -4,9 +4,14 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  Check,
+  Copy,
+  Disc,
+  Download,
   FolderOpen,
   HardDrive,
   KeyRound,
+  Laptop,
   Moon,
   Phone,
   QrCode,
@@ -18,6 +23,8 @@ import type { AuthConfigResponse, DriveItem, TelegramAccountInfo, WebDavMountInf
 import {
   DriveApiError,
   cancelTelegramQrLogin,
+  downloadMacAppZip,
+  downloadMacDmgBuilderScript,
   pollTelegramQrLogin,
   sendTelegramCode,
   startTelegramQrLogin,
@@ -26,6 +33,9 @@ import {
 } from '../services/driveApi';
 import { isLocalFolderMountSupported } from '../services/localMacMount';
 import { TeleMountMark } from './FileIcons';
+
+const DMG_RUN_CMD =
+  'chmod +x ~/Downloads/Build-TeleMount-DMG.command && ~/Downloads/Build-TeleMount-DMG.command';
 
 interface LoginViewProps {
   authConfig: AuthConfigResponse | null;
@@ -70,8 +80,32 @@ export function LoginView({
   const [qrPassword, setQrPassword] = useState('');
   const activeQrFlowRef = useRef('');
 
+  // Public Mac App download state (works without login)
+  const [macDownloadBusy, setMacDownloadBusy] = useState<'dmg' | 'zip' | null>(null);
+  const [macDownloadDone, setMacDownloadDone] = useState<'dmg' | 'zip' | null>(null);
+  const [macDownloadError, setMacDownloadError] = useState<string | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+
   const telegramConfigured = authConfig?.telegramConfigured ?? true;
+  const isDesktopMode = Boolean(authConfig?.desktopMode);
   const localMountSupported = isLocalFolderMountSupported();
+
+  async function handleDownloadMacPackage(kind: 'dmg' | 'zip') {
+    setMacDownloadBusy(kind);
+    setMacDownloadError(null);
+    try {
+      if (kind === 'dmg') {
+        await downloadMacDmgBuilderScript();
+      } else {
+        await downloadMacAppZip();
+      }
+      setMacDownloadDone(kind);
+    } catch (err: unknown) {
+      setMacDownloadError(err instanceof Error ? err.message : 'Unable to download macOS app package.');
+    } finally {
+      setMacDownloadBusy(null);
+    }
+  }
 
   const renderQrImage = useCallback(async (qrUrl: string) => {
     const dataUrl = await QRCode.toDataURL(qrUrl, {
@@ -273,15 +307,28 @@ export function LoginView({
           <span className="whitespace-nowrap shrink-0">Local Folder Mount</span>
         </nav>
 
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F9FAFB] dark:hover:bg-[#23252B] transition-colors whitespace-nowrap shrink-0"
-          aria-label="Toggle color theme"
-        >
-          {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-          <span>{darkMode ? 'Light' : 'Dark'}</span>
-        </button>
+        <div className="flex items-center gap-2.5 shrink-0">
+          {!isDesktopMode && (
+            <button
+              type="button"
+              onClick={() => handleDownloadMacPackage('dmg')}
+              disabled={macDownloadBusy !== null}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#007AFF] hover:bg-[#0066D6] disabled:opacity-50 text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{macDownloadBusy === 'dmg' ? 'Preparing Mac App...' : 'Download Mac App'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-lg border border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F9FAFB] dark:hover:bg-[#23252B] transition-colors whitespace-nowrap shrink-0"
+            aria-label="Toggle color theme"
+          >
+            {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            <span>{darkMode ? 'Light' : 'Dark'}</span>
+          </button>
+        </div>
       </header>
 
       <main className="flex-1 flex items-center justify-center px-6 py-10">
@@ -329,6 +376,94 @@ export function LoginView({
                 </div>
               </div>
             </div>
+
+            {/* Direct macOS Desktop App download card — works without signing in first */}
+            {!isDesktopMode && (
+              <div className="rounded-xl border border-[#E5E7EB] dark:border-[#2A2C32] bg-white dark:bg-[#1C1D21] p-5 space-y-4">
+                <div className="flex items-start gap-3">
+                  <div className="w-9 h-9 rounded-lg bg-[#007AFF]/10 border border-[#007AFF]/20 flex items-center justify-center shrink-0 mt-0.5">
+                    <Laptop className="w-4.5 h-4.5 text-[#007AFF]" />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <h2 className="text-sm font-semibold text-[#111827] dark:text-[#F9FAFB]">
+                      Download TeleMount for macOS
+                    </h2>
+                    <p className="text-xs leading-relaxed text-[#6B7280] dark:text-[#9CA3AF]">
+                      Install the standalone Mac desktop app without signing in here. Includes this full interface, direct media streaming, and automatic Finder mounting at <span className="font-mono">~/TeleMount</span>.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadMacPackage('dmg')}
+                    disabled={macDownloadBusy !== null}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Disc className="w-3.5 h-3.5" />
+                    <span>{macDownloadBusy === 'dmg' ? 'Preparing .dmg...' : 'Download .dmg Builder'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadMacPackage('zip')}
+                    disabled={macDownloadBusy !== null}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D1D5DB] dark:border-[#343740] bg-[#F9FAFB] dark:bg-[#141518] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#F3F4F6] dark:hover:bg-[#23252B] disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#007AFF]" />
+                    <span>{macDownloadBusy === 'zip' ? 'Packing .zip...' : 'Download TeleMount.app (.zip)'}</span>
+                  </button>
+                </div>
+
+                {macDownloadError && (
+                  <p className="text-xs text-[#DC2626] dark:text-[#FCA5A5] flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{macDownloadError}</span>
+                  </p>
+                )}
+
+                {macDownloadDone === 'dmg' && (
+                  <div className="pt-3 border-t border-[#E5E7EB] dark:border-[#2A2C32] space-y-1.5">
+                    <p className="text-[11px] font-medium text-[#111827] dark:text-[#F3F4F6]">
+                      Downloaded <span className="font-mono">Build-TeleMount-DMG.command</span> — run once in Terminal to create and launch <span className="font-mono">TeleMount-macOS.dmg</span>:
+                    </p>
+                    <div className="flex items-center gap-2 rounded-md border border-[#E5E7EB] dark:border-[#2A2C32] bg-[#F9FAFB] dark:bg-[#141518] px-2.5 py-1.5">
+                      <code className="text-[11px] font-mono text-[#111827] dark:text-[#F3F4F6] truncate flex-1">
+                        {DMG_RUN_CMD}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(DMG_RUN_CMD).then(() => {
+                            setCopiedCmd(true);
+                            setTimeout(() => setCopiedCmd(false), 1800);
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border border-[#E5E7EB] dark:border-[#2A2C32] text-[#374151] dark:text-[#D1D5DB] hover:bg-white dark:hover:bg-[#23252B] shrink-0"
+                      >
+                        {copiedCmd ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#16A34A]" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {macDownloadDone === 'zip' && (
+                  <p className="pt-3 border-t border-[#E5E7EB] dark:border-[#2A2C32] text-[11px] text-[#4B5563] dark:text-[#9CA3AF]">
+                    Downloaded <span className="font-mono text-[#111827] dark:text-[#F3F4F6]">TeleMount-macOS.zip</span>. Double-click to unzip, then open <span className="font-mono text-[#111827] dark:text-[#F3F4F6]">Open-TeleMount.command</span> or <span className="font-mono text-[#111827] dark:text-[#F3F4F6]">TeleMount.app</span>.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Right sign-in panel */}

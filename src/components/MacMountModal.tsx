@@ -60,6 +60,7 @@ export function MacMountModal({
   const [activeTab, setActiveTab] = useState<'native' | 'local' | 'finder'>('native');
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const localSupported = isLocalFolderMountSupported();
 
@@ -72,8 +73,11 @@ export function MacMountModal({
 
   async function runDownload(key: string, fn: () => Promise<void>) {
     setBusyAction(key);
+    setActionError(null);
     try {
       await fn();
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Action failed. Please try again.');
     } finally {
       setBusyAction(null);
     }
@@ -191,6 +195,42 @@ export function MacMountModal({
                     )}
                   </div>
                 </div>
+
+                {actionError && (
+                  <div className="rounded-lg border border-[#DC2626]/30 bg-[#FEF2F2] dark:bg-[#2A1718] p-3.5 text-xs text-[#B91C1C] dark:text-[#FCA5A5] space-y-2">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span className="leading-relaxed">{actionError}</span>
+                    </div>
+                    {mountInfo && (
+                      <div className="pt-2 border-t border-[#DC2626]/20 space-y-1.5">
+                        <p className="text-[11px] font-medium">
+                          Or mount manually in macOS Terminal:
+                        </p>
+                        <div className="flex items-center gap-2 rounded bg-white/80 dark:bg-black/30 px-2.5 py-1.5">
+                          <code className="text-[11px] font-mono truncate flex-1">{mountInfo.terminalCommand}</code>
+                          <button
+                            type="button"
+                            onClick={() => copyValue('desktop-fallback-cmd', mountInfo.terminalCommand)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#DC2626]/25 text-[11px] font-medium shrink-0"
+                          >
+                            {copiedField === 'desktop-fallback-cmd' ? (
+                              <>
+                                <Check className="w-3 h-3" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             ) : (
             <div className="space-y-4">
