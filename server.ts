@@ -139,6 +139,8 @@ function getConfiguredUpdateServerUrl(): string | null {
   return null;
 }
 
+let cachedServerBuildMeta: { key: string; expiresAt: number; meta: ReturnType<typeof computeBuildInfo> } | null = null;
+
 function getCurrentServerBuildMeta(req?: Request) {
   if (IS_MAC_DESKTOP_MODE) {
     const installed = readInstalledBuildMeta(__dirname);
@@ -147,7 +149,14 @@ function getCurrentServerBuildMeta(req?: Request) {
       updateServerUrl: getConfiguredUpdateServerUrl() || installed.updateServerUrl,
     };
   }
-  return computeBuildInfo(__dirname, req ? getBaseUrl(req) : undefined);
+  const baseUrl = req ? getBaseUrl(req) : '';
+  const now = Date.now();
+  if (cachedServerBuildMeta && cachedServerBuildMeta.key === baseUrl && cachedServerBuildMeta.expiresAt > now) {
+    return cachedServerBuildMeta.meta;
+  }
+  const meta = computeBuildInfo(__dirname, baseUrl || undefined);
+  cachedServerBuildMeta = { key: baseUrl, expiresAt: now + 5000, meta };
+  return meta;
 }
 
 // IMPORTANT: All macOS mount/unmount helpers MUST be 100% asynchronous and NEVER call
@@ -1401,8 +1410,30 @@ exec node "$APP_DIR/mac-drive.mjs"
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get(/(.*)/, (_req, res) => {
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+        fallthrough: false,
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
+    app.get(/(.*)/, (req, res) => {
+      if (req.path.startsWith('/api/') || req.path.startsWith('/assets/')) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

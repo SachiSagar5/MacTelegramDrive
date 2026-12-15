@@ -39,23 +39,42 @@ function apiHeaders(extra: Record<string, string> = {}): Record<string, string> 
   };
 }
 
-async function safeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  const method = (init?.method || 'GET').toUpperCase();
+async function safeFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit & { timeoutMs?: number }
+): Promise<Response> {
+  const { timeoutMs, ...fetchInit } = init || {};
+  const method = (fetchInit.method || 'GET').toUpperCase();
   const canRetry = method === 'GET' || method === 'HEAD';
   let lastError: unknown;
 
   for (let attempt = 0; attempt < (canRetry ? 2 : 1); attempt++) {
+    let controller: AbortController | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      return await fetch(input, init);
+      let signal = fetchInit.signal;
+      if (timeoutMs && timeoutMs > 0 && !signal) {
+        controller = new AbortController();
+        signal = controller.signal;
+        timer = setTimeout(() => controller?.abort(), timeoutMs);
+      }
+      return await fetch(input, { ...fetchInit, signal });
     } catch (err) {
-      if (init?.signal?.aborted) {
+      if (fetchInit.signal?.aborted) {
         throw err;
+      }
+      if (controller?.signal.aborted) {
+        throw new DriveApiError('Request timed out while contacting the TeleMount server.', {
+          code: 'REQUEST_TIMEOUT',
+        });
       }
       lastError = err;
       if (attempt === 0 && canRetry) {
         await new Promise((r) => setTimeout(r, 450));
         continue;
       }
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -70,7 +89,11 @@ async function safeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
 }
 
 export async function fetchAuthConfig(): Promise<AuthConfigResponse> {
-  const res = await safeFetch('/api/auth/config', { credentials: 'include' });
+  const res = await safeFetch('/api/auth/config', {
+    credentials: 'include',
+    cache: 'no-store',
+    timeoutMs: 8000,
+  });
   return parseJsonResponse<AuthConfigResponse>(res);
 }
 
@@ -86,7 +109,9 @@ export async function restoreActiveSession(): Promise<
 > {
   const res = await safeFetch('/api/auth/session', {
     credentials: 'include',
+    cache: 'no-store',
     headers: apiHeaders(),
+    timeoutMs: 12000,
   });
   return parseJsonResponse(res);
 }

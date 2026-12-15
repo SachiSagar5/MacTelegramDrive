@@ -354,10 +354,40 @@ open_desktop_window() {
   open "$APP_URL"
 }
 
-# If TeleMount server is already running cleanly, just open/focus the desktop window
-if curl -sf "$APP_URL/api/health" >/dev/null 2>&1; then
+# Decide whether the bundled app inside TeleMount.app is newer than ~/.telemount-mac/app
+SHOULD_SYNC_BUNDLE=1
+if [ -f "$WORK_APP/server.ts" ] && [ -f "$WORK_APP/dist/index.html" ] && [ -f "$WORK_APP/build-meta.json" ] && [ -f "$BUNDLED_APP/build-meta.json" ]; then
+  SYNC_DECISION=$(node -e '
+    const fs = require("fs");
+    try {
+      const work = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const bundled = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+      const workTs = Date.parse(work.builtAt || "") || 0;
+      const bundledTs = Date.parse(bundled.builtAt || "") || 0;
+      console.log(bundledTs > workTs ? "sync" : "keep");
+    } catch {
+      console.log("sync");
+    }
+  ' "$WORK_APP/build-meta.json" "$BUNDLED_APP/build-meta.json" 2>/dev/null || echo "sync")
+  if [ "$SYNC_DECISION" = "keep" ]; then
+    SHOULD_SYNC_BUNDLE=0
+  fi
+fi
+
+# If TeleMount server is already running cleanly AND no newer bundle needs syncing, just focus/open the window
+if [ "$SHOULD_SYNC_BUNDLE" -eq 0 ] && curl -sf -m 2 "$APP_URL/api/health" >/dev/null 2>&1; then
   open_desktop_window
   exit 0
+fi
+
+# If an older TeleMount instance is running on the same port while installing a newer .app, stop it cleanly first
+if curl -sf -m 2 "$APP_URL/api/health" >/dev/null 2>&1; then
+  if [ -f "$PID_FILE" ]; then
+    OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
+    [ -n "$OLD_PID" ] && kill -TERM "$OLD_PID" 2>/dev/null || true
+  fi
+  lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | xargs kill -TERM 2>/dev/null || true
+  sleep 0.6
 fi
 
 # 1. Verify Node.js 18+
@@ -394,27 +424,7 @@ if [ ! -f "$CONFIG_ENV" ]; then
   chmod 600 "$CONFIG_ENV"
 fi
 
-# 3. Sync bundled UI + server code into ~/.telemount-mac/app ONLY on first launch
-#    or when the .app bundle is strictly newer than an already-installed in-place update!
-SHOULD_SYNC_BUNDLE=1
-if [ -f "$WORK_APP/server.ts" ] && [ -f "$WORK_APP/build-meta.json" ] && [ -f "$BUNDLED_APP/build-meta.json" ]; then
-  SYNC_DECISION=$(node -e '
-    const fs = require("fs");
-    try {
-      const work = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      const bundled = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-      const workTs = Date.parse(work.builtAt || "") || 0;
-      const bundledTs = Date.parse(bundled.builtAt || "") || 0;
-      console.log(bundledTs > workTs ? "sync" : "keep");
-    } catch {
-      console.log("sync");
-    }
-  ' "$WORK_APP/build-meta.json" "$BUNDLED_APP/build-meta.json" 2>/dev/null || echo "sync")
-  if [ "$SYNC_DECISION" = "keep" ]; then
-    SHOULD_SYNC_BUNDLE=0
-  fi
-fi
-
+# 3. Sync bundled UI + server code into ~/.telemount-mac/app when needed
 if [ "$SHOULD_SYNC_BUNDLE" -eq 1 ]; then
   rm -rf "$WORK_APP/dist" "$WORK_APP/server" "$WORK_APP/scripts" "$WORK_APP/src"
   cp -R "$BUNDLED_APP/." "$WORK_APP/"
@@ -432,7 +442,7 @@ fi
 
 ln -sfn "$RUNTIME_DIR/node_modules" "$WORK_APP/node_modules"
 
-# Clean up any dead PID from a previous run
+# Clean up any leftover listener on the local port
 if [ -f "$PID_FILE" ]; then
   OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
   if [ -n "$OLD_PID" ]; then
@@ -440,11 +450,12 @@ if [ -f "$PID_FILE" ]; then
   fi
   rm -f "$PID_FILE"
 fi
+lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | xargs kill 2>/dev/null || true
 
 # 5. Spawn readiness helper that opens the standalone TeleMount UI window the moment localhost responds
 (
-  for _ in $(seq 1 60); do
-    if curl -sf "$APP_URL/api/health" >/dev/null 2>&1; then
+  for _ in $(seq 1 120); do
+    if curl -sf -m 2 "$APP_URL/api/health" >/dev/null 2>&1; then
       open_desktop_window
       exit 0
     fi

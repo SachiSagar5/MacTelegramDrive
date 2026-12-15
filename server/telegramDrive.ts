@@ -636,6 +636,16 @@ function cleanupExpiredPendingLogins(): void {
   }
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 async function finalizeAuthorizedSession(
   client: TelegramClient,
   options: {
@@ -644,10 +654,15 @@ async function finalizeAuthorizedSession(
     existingToken?: string;
     existingWebdavUser?: string;
     existingWebdavPass?: string;
+    fastRestore?: boolean;
   } = {}
 ): Promise<ActiveSession> {
-  const me = await client.getMe();
-  const { storageEntity, storageChannelId, storageTitle } = await resolveOrCreateStorageChannel(client);
+  const me = await withTimeout(client.getMe(), 10000, 'Telegram getMe');
+  const { storageEntity, storageChannelId, storageTitle } = await withTimeout(
+    resolveOrCreateStorageChannel(client),
+    12000,
+    'Telegram storage channel lookup'
+  );
 
   const account: TelegramAccountInfo = {
     id: String(me.id),
@@ -668,6 +683,9 @@ async function finalizeAuthorizedSession(
     chatEntities.set(storageChannelId, storageEntity);
   }
 
+  // Hydrate immediately from local mirror if available so desktop app boots in milliseconds
+  const cachedIndex = readLocalIndexMirror(account.id);
+
   const session: ActiveSession = {
     token,
     client,
@@ -676,14 +694,14 @@ async function finalizeAuthorizedSession(
     storageChannelId,
     chatEntities,
     indexMessageId: null,
-    index: {
+    index: cachedIndex ?? {
       version: 1,
       updatedAt: new Date().toISOString(),
       items: [],
     },
     webdavUser,
     webdavPass,
-    lastSyncedAt: new Date().toISOString(),
+    lastSyncedAt: cachedIndex?.updatedAt || new Date().toISOString(),
   };
 
   // Enable bounded auto-reconnect now that the client is authenticated
@@ -699,16 +717,28 @@ async function finalizeAuthorizedSession(
     internalClient._sender._reconnectRetries = 5;
   }
 
-  try {
-    await loadAndReconcileIndex(session);
-  } catch (err: unknown) {
-    console.warn(
-      '[TeleMount] Initial drive index sync warning (continuing login):',
-      err instanceof Error ? err.message : String(err)
-    );
-  }
   activeSessions.set(token, session);
   persistSessionRecord(session, options.transport ?? 'wss');
+
+  if (options.fastRestore && cachedIndex && cachedIndex.items.length > 0) {
+    // Reconcile fresh Telegram messages in the background without blocking app startup
+    void loadAndReconcileIndex(session).catch((err: unknown) => {
+      console.warn(
+        '[TeleMount] Background drive sync warning:',
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+  } else {
+    try {
+      await withTimeout(loadAndReconcileIndex(session), 8000, 'Initial Telegram drive sync');
+    } catch (err: unknown) {
+      console.warn(
+        '[TeleMount] Initial drive index sync warning (continuing in background):',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
   return session;
 }
 
@@ -1291,32 +1321,43 @@ export async function restoreSessionByToken(token: string | undefined): Promise<
     const saved = readPersistedSessions()[token];
     if (!saved || !saved.sessionString) return null;
 
-    let client: TelegramClient | null = null;
-    try {
-      client = createTelegramClient(cfg, {
-        transport: saved.transport || 'wss',
-        sessionString: saved.sessionString,
-      });
-      await client.connect();
-      const authorized = await client.isUserAuthorized();
-      if (!authorized) {
+    const preferredTransport: TelegramTransport = saved.transport || 'wss';
+    const transportsToTry: TelegramTransport[] =
+      preferredTransport === 'wss' ? ['wss', 'tcp443'] : ['tcp443', 'wss'];
+
+    for (const transport of transportsToTry) {
+      let client: TelegramClient | null = null;
+      try {
+        client = createTelegramClient(cfg, {
+          transport,
+          sessionString: saved.sessionString,
+        });
+        await withTimeout(client.connect(), 8000, `Telegram restore connect (${transport})`);
+        const authorized = await withTimeout(client.isUserAuthorized(), 6000, 'Telegram auth check');
+        if (!authorized) {
+          await destroyClientSafely(client);
+          removePersistedSessionRecord(token);
+          return null;
+        }
+        return await finalizeAuthorizedSession(client, {
+          transport,
+          existingToken: saved.token,
+          existingWebdavUser: saved.webdavUser,
+          existingWebdavPass: saved.webdavPass,
+          fastRestore: true,
+        });
+      } catch (err: unknown) {
+        console.warn(
+          `[TeleMount] Session restore attempt (${transport}) failed:`,
+          err instanceof Error ? err.message : String(err)
+        );
         await destroyClientSafely(client);
-        removePersistedSessionRecord(token);
-        return null;
       }
-      return await finalizeAuthorizedSession(client, {
-        transport: saved.transport || 'wss',
-        existingToken: saved.token,
-        existingWebdavUser: saved.webdavUser,
-        existingWebdavPass: saved.webdavPass,
-      });
-    } catch {
-      await destroyClientSafely(client);
-      return null;
-    } finally {
-      sessionRestorePromises.delete(token);
     }
-  })();
+    return null;
+  })().finally(() => {
+    sessionRestorePromises.delete(token);
+  });
 
   sessionRestorePromises.set(token, restorePromise);
   return restorePromise;
@@ -1538,7 +1579,7 @@ async function scanChatIntoFolder(
 ): Promise<boolean> {
   let discovered = false;
   try {
-    const msgs = await session.client.getMessages(entity, { limit });
+    const msgs = await withTimeout(session.client.getMessages(entity, { limit }), 8000, 'Telegram channel scan');
     for (const msg of msgs) {
       if (msg.message && msg.message.includes(INDEX_CAPTION_TAG)) continue;
       const key = `${chatId}:${msg.id}`;

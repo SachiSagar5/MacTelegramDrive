@@ -310,9 +310,18 @@ export default function App() {
     }
   }
 
+  const [bootTakingLong, setBootTakingLong] = useState(false);
+
   // Boot: restore active Telegram session from HttpOnly cookie so page refresh never logs user out
   useEffect(() => {
     let active = true;
+    const slowTimer = window.setTimeout(() => {
+      if (active) setBootTakingLong(true);
+    }, 3000);
+    const hardStopTimer = window.setTimeout(() => {
+      if (active) setBootingSession(false);
+    }, 10000);
+
     Promise.all([
       fetchAuthConfig().catch(() => ({ telegramConfigured: false, appUrl: window.location.origin })),
       restoreActiveSession().catch(() => ({ authenticated: false as const })),
@@ -326,14 +335,26 @@ export default function App() {
           setMountInfo(sessionRes.mountInfo);
           setMode('telegram');
           setActiveSection('drive');
+          // Refresh fresh Telegram messages asynchronously after UI is already interactive
+          void syncDriveFromTelegram()
+            .then((syncRes) => {
+              if (active && Array.isArray(syncRes.items)) {
+                setItems(syncRes.items);
+              }
+            })
+            .catch(() => undefined);
         }
       })
       .finally(() => {
+        window.clearTimeout(slowTimer);
+        window.clearTimeout(hardStopTimer);
         if (active) setBootingSession(false);
       });
 
     return () => {
       active = false;
+      window.clearTimeout(slowTimer);
+      window.clearTimeout(hardStopTimer);
     };
   }, []);
 
@@ -1269,8 +1290,25 @@ export default function App() {
 
   if (bootingSession) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-[#F5F6F8] dark:bg-[#141518] text-[#6B7280] dark:text-[#9CA3AF] text-sm">
-        Restoring TeleMount session...
+      <div className="h-screen w-screen flex flex-col items-center justify-center gap-4 bg-[#F5F6F8] dark:bg-[#141518] text-[#6B7280] dark:text-[#9CA3AF] text-sm px-6 text-center">
+        <div className="flex items-center gap-2.5">
+          <RefreshCw className="w-4 h-4 animate-spin text-[#007AFF]" />
+          <span>Starting TeleMount...</span>
+        </div>
+        {bootTakingLong && (
+          <div className="flex flex-col items-center gap-2.5">
+            <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF] max-w-xs">
+              Connecting to Telegram is taking longer than expected.
+            </p>
+            <button
+              type="button"
+              onClick={() => setBootingSession(false)}
+              className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#D1D5DB] dark:border-[#343740] bg-white dark:bg-[#1C1D21] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#F3F4F6] dark:hover:bg-[#23252B] transition-colors"
+            >
+              Continue to Sign In
+            </button>
+          </div>
+        )}
       </div>
     );
   }
